@@ -3328,6 +3328,19 @@ def sobol_indices(
     return {key: np.asarray(result[key], dtype=np.float64) for key in keys}
 
 
+def base_rows_constant(response: NDArray, size: int) -> bool:
+    """
+    Whether the A and B rows of a response in SALib's row order (the
+    first and the last row of every block of ``size`` rows) all hold one
+    value. The estimators divide by the variance of those rows: with one
+    value on all of them the indices are undefined, and SALib's
+    estimators return a one-element array for the case, which numpy 2.4
+    and later refuse to store as a scalar (SALib 1.5.2 raises).
+    """
+    blocks = np.asarray(response, dtype=np.float64).reshape(-1, size)
+    return bool(np.ptp(blocks[:, [0, -1]]) == 0)
+
+
 def analyze_response(
     values: Mapping[int, float],
     names: Sequence[str],
@@ -3343,15 +3356,19 @@ def analyze_response(
     Returns:
         A record with the index arrays (S1, S1_conf, ST, ST_conf, S1_half,
         ST_half, S2/S2_conf with second_order), kept/dropped blocks and
-        n_blocks_used; None if fewer than two blocks survive.
+        n_blocks_used; None if fewer than two blocks survive or the
+        kept blocks' A and B rows all hold one value (zero variance: the
+        indices are undefined, ``base_rows_constant``). The half-design
+        indices are NaN when the first half is too small or constant in
+        that sense.
     """
     size = block_size(len(names), second_order)
     response, kept, dropped = assemble_response(values, n_blocks, size)
-    if len(kept) < 2:
+    if len(kept) < 2 or base_rows_constant(response, size):
         return None
     indices: dict[str, Any] = sobol_indices(response, names, second_order, n_bootstrap, seed)
     n_half = len(kept) // 2
-    if n_half >= 2:
+    if n_half >= 2 and not base_rows_constant(response[: n_half * size], size):
         half = sobol_indices(response[: n_half * size], names, second_order, n_bootstrap, seed)
         indices["S1_half"], indices["ST_half"] = half["S1"], half["ST"]
     else:
@@ -3394,7 +3411,11 @@ def analyze_sweep(
         values = qoi_values(qoi_records, qoi)
         result = analyze_response(values, names, n_blocks, bool(spec["second_order"]), n_bootstrap, seed)
         if result is None:
-            print(f"  {qoi}: fewer than two complete blocks, skipped", flush=True)
+            print(
+                f"  {qoi}: fewer than two complete blocks, or one value on every A and B row (zero variance, the "
+                "indices are undefined): skipped",
+                flush=True,
+            )
             summary["qois"][qoi] = {**accounting, "skipped": True}
             continue
         assert result["dropped_blocks"] == accounting["dropped_blocks"]  # one rule, two callers

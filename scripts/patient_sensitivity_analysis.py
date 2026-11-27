@@ -83,7 +83,11 @@ Clinical schedule (fixed), defined on model days relative to the CRT
 start session and NOT on calendar weekdays (the follow-up dates of the
 tsv are approximate, and the dataset convention is that the CRT start
 session marks the start of a full Stupp week): resection
-RESECTION_DAYS_BEFORE_POSTOP (3) days before the post-op scan date;
+RESECTION_DAYS_BEFORE_POSTOP (3) days before the post-op scan date (the
+data hold no surgery date) but never before the pre-op scan: a post-op
+scan fewer than 3 days after the pre-op one puts the resection on the
+pre-op scan day, whose frame is taken before the resection fires (see
+Snapshots below);
 with t3 the day of the CRT start session (ses-03 for sub-01),
 chemoradiotherapy (CRT) with N_FRACTIONS (30) fractions at
 t3 + 7 w + d for w = 0..CRT_WEEKS - 1 (6 weeks) and
@@ -120,7 +124,12 @@ the shifted rt_times, chemo_times (with chemo_doses) and
   rt_dose = <dose map>  (the solver's TOTAL dose over all fractions: the
             per-fraction dose is rt_dose / len(rt_times); the design step
             prints the map's maximum and warns when it is not a plausible
-            total of about 60 Gy, RT_TOTAL_DOSE_PLAUSIBLE_GY)
+            total of about 60 Gy, RT_TOTAL_DOSE_PLAUSIBLE_GY; a map with
+            negative values is not used as it is: the design step writes
+            a copy with them set to 0 into the sweep directory,
+            DOSE_CLIPPED_FILE, the runs read that copy and spec.json
+            records the clipping under dose_clipping; the patient's
+            file is not changed, ``nonnegative_dose``)
   white_matter_pbmap / gray_matter_pbmap = the patient's maps
 and everything else from the base config (--config, default
 fisher_kpp_jax/configs/FKPPSolver_stupp.json: steps_per_day 12 among
@@ -273,6 +282,58 @@ bounding box of the reference whole mask and the whole density at or
 above the smallest threshold in use (exact: every mask lies inside it;
 the whole density is pointwise at least every other region's).
 
+Objective QoIs (since 2026-11-20; ``objective_qois``, recorded in
+spec.json and qoi_summary.json under objective): the objective J of the
+CMA-ES fit, scripts/patient_cmaes_fit.py, at the fit's defaults
+(--objective full, the solver's default --loss, the default
+--session-weights), computed by the definitions the fit script imports
+from here, so a run scores here what the same fields score in the fit.
+They differ from the QoIs above in four ways:
+  Dice      the SOFT Dice (``dice_pair``),
+              (2 overlap + epsilon) / (model + reference + epsilon)
+            with the volumes of the thresholded model mask, of the
+            reference mask and of their overlap and epsilon =
+            SOFT_DICE_EPSILON_ML = 0.5 mL (500 voxels at 1 mm): 1 when
+            both masks are empty, epsilon / (model + epsilon) for a model
+            volume against an empty reference, never NaN
+  masks     the objective's (``objective_session_references``): the masks
+            above with, in every later session, the post-op session's
+            label-4 voxels (the solver's resection cavity, which the
+            model keeps empty) excluded as well; the pre-op reference
+            core is labels 1 and 3 for both solvers
+  sessions  EVERY session counts, the pre-op one included, with the
+            weights of ``objective_weights``: 1 per later session and
+            PREOP_SESSION_WEIGHT (2) for the pre-op session, which
+            so counts twice as much as one later scan
+  loss      OBJECTIVE_LOSSES. standard (core): J(tau_c) = the weighted
+            mean over the sessions of the core's soft Dice. twospecies
+            (core+necrotic): J(tau_c, tau_n) = the equal-weight mean of
+            the core's weighted session mean (pre-op: the thresholded P
+            or the thresholded N against labels 1 and 3,
+            ``model_core_mask``; later: the thresholded P against label
+            3) and the necrotic region's (the thresholded N against
+            label 1; a session without a necrotic label is dropped from
+            that mean)
+Columns, per run:
+  objective          J at the row thresholds (the sampled ones in sampled
+                     mode, where a core threshold may lie below the
+                     fit's grid; the fixed ones in profiled mode)
+  objective_star     J at the profiled thresholds, the fit's J: the
+                     maximum over OBJECTIVE_GRID_CORE (0.50..0.85, the
+                     core grid without the values below 0.5), with the
+                     necrotic region over OBJECTIVE_GRID_CORE x
+                     THRESHOLD_GRID_NECROTIC; ONE threshold (pair) for all
+                     sessions, the first grid value on a tie. It depends
+                     on the run alone, so the cheap factors' indices are
+                     zero
+  objective_core_threshold_star, objective_necrotic_threshold_star
+                     the profiled thresholds (recorded, not analysed)
+and per session <ses>_objective_dice_<r> and <ses>_objective_dice_star_<r>
+for r = core (and necrotic), the session's soft-Dice terms at the row and
+at the profiled thresholds. The fit's loss is 1 - J. A sweep designed
+before 2026-11-20 gets the objective QoIs as well when its qoi and
+analyze steps are run again (``sweep_analysed_qois``).
+
 Output layout (--output-dir, default DEFAULT_OUTPUT_DIR; --name required):
   <output-dir>/<name>/
     search_space.json  copy of the search-space file
@@ -307,8 +368,9 @@ Output layout (--output-dir, default DEFAULT_OUTPUT_DIR; --name required):
                        recorded days and the files per session)
     run_status.csv     appended as runs finish (STATUS_COLUMNS)
     qoi.csv            one line per Saltelli row (``qoi_columns`` of the
-                       solver: the row thresholds per region, the
-                       session QoIs of the regions)
+                       solver: the row thresholds per region, the per-run
+                       QoIs, the objective QoIs, the session QoIs of the
+                       regions)
     qoi_summary.json   run counts, NaN counts (per region) and relabelled
                        cavity voxels per session, the solver and the
                        label conventions, the per-QoI run/block accounting
@@ -318,6 +380,9 @@ Run from the project root, e.g.:
   python scripts/patient_sensitivity_analysis.py design --name sa_sub01 --log2-n 3 --threshold-mode profiled
   python scripts/patient_sensitivity_analysis.py design --solver twospecies --name sa_sub01_twospecies --log2-n 3
   python scripts/patient_sensitivity_analysis.py run --sweep-dir <output-dir>/sa_sub01 --gpus 2,3
+  python scripts/patient_sensitivity_analysis.py run --sweep-dir <output-dir>/sa_sub01 --gpus 2,3 --blocks 512
+      (only the first 512 Saltelli blocks; qoi and analyze then use the complete blocks, a later run without
+      --blocks does the rest)
   python scripts/patient_sensitivity_analysis.py qoi --sweep-dir <output-dir>/sa_sub01
   python scripts/patient_sensitivity_analysis.py analyze --sweep-dir <output-dir>/sa_sub01
   python scripts/patient_sensitivity_analysis.py all --name sa_sub01 --gpus 2,3
@@ -342,7 +407,7 @@ import traceback
 import warnings
 from collections.abc import Iterable, Mapping, Sequence
 from concurrent.futures import ProcessPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from queue import Empty, Queue
@@ -376,6 +441,8 @@ from sensitivity_analysis import (  # noqa: E402
     DEFAULT_N_BOOTSTRAP,
     DERIVED_VOLUME_KEYS,
     MASS_FLOOR_VOXELS,
+    SEED_KEYS,
+    SEED_POSITIONS_KEY,
     SOBOL_COLUMNS,
     SOLVER_KEY,
     TAU_CORE,
@@ -468,6 +535,7 @@ TISSUE_FILES: dict[str, str] = {
 PREOP_SEGMENTATION_FILE = "tumor_segmentation/tumor_seg.nii.gz"
 LATER_SEGMENTATION_FILE = "longitudinal/recurrence_preop.nii.gz"
 DOSE_FILE = "longitudinal/dose_warped_longitudinal.nii.gz"
+DOSE_CLIPPED_FILE = "rt_dose_clipped.nii.gz"  # in the sweep directory (``nonnegative_dose``)
 SESSION_COLUMNS: tuple[str, ...] = ("subject", "session", "label", "date")
 LABEL_PREOP, LABEL_POSTOP, LABEL_FOLLOWUP = "preop", "postop", "followup"
 
@@ -614,6 +682,35 @@ REGION_THRESHOLD_COLUMNS: dict[str, str] = {
     REGION_NECROTIC: NECROTIC_THRESHOLD_FACTOR,
 }
 
+# The objective of the CMA-ES fit (scripts/patient_cmaes_fit.py), which the
+# QoI step scores as QoIs of its own (``objective_qois``; the module
+# docstring's Objective QoIs). These are the definitions the fit script
+# imports, so the two scripts score the same quantity:
+#   OBJECTIVE_LOSSES      the loss per solver (the fit's default --loss): the
+#                         core alone, or the core and the necrotic region of
+#                         the two-species model
+#   SOFT_DICE_EPSILON_ML  the epsilon of the soft Dice (``dice_pair``): 500
+#                         voxels at 1 mm
+#   PREOP_SESSION_WEIGHT  the pre-op session's weight, every later session
+#                         weighing 1 (``objective_weights``): the pre-op scan
+#                         counts twice as much as one later scan (since
+#                         2026-11-20; before, the pre-op weight was a multiple
+#                         of the later sessions' summed weight: 1.0 times it
+#                         from 2026-10-27 to 2026-10-28, then 0.5 times it)
+#   OBJECTIVE_GRID_CORE   the profiled core thresholds: THRESHOLD_GRID_CORE
+#                         without the values below
+#                         OBJECTIVE_CORE_THRESHOLD_FLOOR (since 2026-09-27: a
+#                         core threshold below 0.5 is not a defensible
+#                         enhancing-tumour threshold)
+# The necrotic region is profiled on THRESHOLD_GRID_NECROTIC.
+OBJECTIVE_LOSSES: dict[str, str] = {"standard": "core", "twospecies": "core+necrotic"}
+SOFT_DICE_EPSILON_ML = 0.5
+PREOP_SESSION_WEIGHT = 2.0
+OBJECTIVE_CORE_THRESHOLD_FLOOR = 0.5
+OBJECTIVE_GRID_CORE: tuple[float, ...] = tuple(t for t in THRESHOLD_GRID_CORE if t >= OBJECTIVE_CORE_THRESHOLD_FLOOR)  # 0.50..0.85
+if not OBJECTIVE_GRID_CORE:
+    raise RuntimeError(f"OBJECTIVE_CORE_THRESHOLD_FLOOR {OBJECTIVE_CORE_THRESHOLD_FLOOR} leaves no value of the core grid {THRESHOLD_GRID_CORE}.")
+
 # Run directory files besides Result.save's.
 SNAPSHOT_FIELD = "cell_density"  # the field the run-one snapshots hold
 SNAPSHOT_SUFFIX = f"_{SNAPSHOT_FIELD}.nii.gz"
@@ -655,6 +752,39 @@ FIXED_QOIS: list[str] = fixed_qoi_names(REGIONS)
 FIELD_QOIS: list[str] = ["mass", "log10_mass", "centroid_drift", "R_g", "anisotropy", "log10_anisotropy", "wm_fraction"]
 FIELD_ANALYSED_QOIS: list[str] = ["log10_mass", "centroid_drift", "R_g", "log10_anisotropy", "wm_fraction"]
 RUN_QOIS: list[str] = ["dice_mean_core"]
+# The objective QoIs per run (``objective_qois``): the fit's objective at the
+# row thresholds and at its profiled ones.
+OBJECTIVE_QOIS: list[str] = ["objective", "objective_star"]
+
+
+def objective_regions(regions: Sequence[str] = REGIONS) -> list[str]:
+    """The regions the objective scores (OBJECTIVE_LOSSES): the core, and
+    the necrotic region of a design that has it."""
+    return [region for region in (REGION_CORE, REGION_NECROTIC) if region in regions]
+
+
+def objective_threshold_columns(regions: Sequence[str] = REGIONS) -> list[str]:
+    """The qoi.csv columns of the objective's profiled thresholds, per run:
+    objective_core_threshold_star and, with the necrotic region,
+    objective_necrotic_threshold_star."""
+    return [f"objective_{REGION_THRESHOLD_COLUMNS[region]}_star" for region in objective_regions(regions)]
+
+
+def objective_session_qoi_names(regions: Sequence[str] = REGIONS) -> list[str]:
+    """The objective QoI columns per session, unprefixed: the session's
+    soft-Dice term per scored region at the row thresholds
+    (objective_dice_<region>), then at the profiled thresholds
+    (objective_dice_star_<region>)."""
+    scored = objective_regions(regions)
+    return [*(f"objective_dice_{region}" for region in scored), *(f"objective_dice_star_{region}" for region in scored)]
+
+
+def objective_analysed_qois(prefixes: Sequence[str], regions: Sequence[str] = REGIONS) -> list[str]:
+    """The analysed objective QoIs: the per-session terms, then the per-run
+    objective (the profiled thresholds are recorded, not analysed)."""
+    return [f"{prefix}{name}" for prefix in prefixes for name in objective_session_qoi_names(regions)] + list(OBJECTIVE_QOIS)
+
+
 ROW_THRESHOLD_COLUMNS: list[str] = row_threshold_columns(DEFAULT_SOLVER_MODE)
 CARRIED_COLUMNS: list[str] = ["voxel_volume", "final_time", "n_steps", "dt", "wall_time_s"]
 STATUS_COLUMNS: list[str] = ["run_name", "success", "exit_code", "wall_time_s", "error", "final_time", "n_steps", "dt"]
@@ -940,6 +1070,58 @@ def patient_files(root: str | Path, patient: str, sessions: Sequence[Session]) -
     if missing:
         raise FileNotFoundError("patient file(s) not found:\n  " + "\n  ".join(missing))
     return data
+
+
+def nonnegative_dose(data: PatientData, directory: str | Path) -> tuple[PatientData, dict[str, Any] | None]:
+    """
+    The patient's files with a dose map free of negative values. Some of
+    the dataset's dose maps hold negative values (thin patches at the edge
+    where the map is cut to zero next to high dose), which no dose can
+    take and the solver refuses. Such a map is written to ``directory``
+    as DOSE_CLIPPED_FILE with every negative value set to 0 (same grid
+    and affine, everything else unchanged) and the returned data name
+    that copy as their dose map; the patient's own file is not changed.
+    A map without negative values is kept as it is.
+
+    Returns:
+        The data and the spec.json record of the clipping (dose_clipping:
+        the source file, the copy, the voxel counts and the range before
+        the clipping), None when nothing was clipped.
+
+    Raises:
+        ValueError: The map holds non-finite values.
+    """
+    image = nib.load(str(data.dose))
+    dose = np.asarray(image.dataobj, dtype=np.float64)
+    if not np.all(np.isfinite(dose)):
+        raise ValueError(f"{data.dose}: the dose map must be finite.")
+    negative = dose < 0
+    if not negative.any():
+        return data, None
+    dtype = image.get_data_dtype()
+    if not np.issubdtype(dtype, np.floating):
+        dtype = np.dtype(np.float32)
+    header = image.header.copy()
+    header.set_data_dtype(dtype)
+    clipped = np.where(negative, 0.0, dose).astype(dtype)
+    path = Path(directory).resolve() / DOSE_CLIPPED_FILE
+    nib.save(nib.Nifti1Image(clipped, image.affine, header), str(path))
+    record = {
+        "rule": "negative dose values set to 0 in a copy inside the sweep directory; the source file is not changed",
+        "source": str(data.dose),
+        "file": str(path),
+        "n_negative": int(negative.sum()),
+        "n_below_minus_1_gy": int((dose < -1.0).sum()),
+        "min_gy_before": float(dose.min()),
+        "max_gy": float(dose.max()),
+    }
+    warnings.warn(
+        f"{data.dose}: {record['n_negative']} negative dose voxels (minimum {record['min_gy_before']:.4g} Gy, "
+        f"{record['n_below_minus_1_gy']} below -1 Gy) are set to 0 in the copy {path}, which the runs read; "
+        "the source file is not changed.",
+        stacklevel=2,
+    )
+    return replace(data, dose=path), record
 
 
 def _label_counts(segmentation: NDArray) -> dict[str, int]:
@@ -1269,6 +1451,15 @@ class Timeline:
         return int(offset) - self.crt_start_offset
 
     @property
+    def resection_to_postop_days(self) -> int | None:
+        """Days from the resection to the post-op scan
+        (RESECTION_DAYS_BEFORE_POSTOP unless ``build_timeline`` moved the
+        resection onto the pre-op scan day); None without a post-op
+        session."""
+        postop = next((s for s in self.sessions if s.label == LABEL_POSTOP), None)
+        return None if postop is None else self.snapshot_offsets[postop.id] - self.resection_offset
+
+    @property
     def snapshot_offsets(self) -> dict[str, int]:
         return {s.id: (s.date - self.preop_date).days for s in self.sessions}
 
@@ -1316,6 +1507,7 @@ class Timeline:
             "crt_offset_days": "days relative to the CRT start session's day (t3), the calendar dates are for reference",
             "sessions": [{**s.record(), "offset_days": self.snapshot_offsets[s.id]} for s in self.sessions],
             "resection": {"date": self.date_of(self.resection_offset).isoformat(), "offset_days": self.resection_offset},
+            "resection_to_postop_days": self.resection_to_postop_days,
             "crt_start": {
                 "session": self.crt_session_id,
                 "date": self.date_of(self.crt_start_offset).isoformat(),
@@ -1377,7 +1569,9 @@ def build_timeline(sessions: Sequence[Session], protocol: Protocol) -> Timeline:
     The clinical timeline of the module docstring as day offsets after
     the pre-op scan: the sessions (the pre-op one first, then by date),
     the resection RESECTION_DAYS_BEFORE_POSTOP days before the post-op
-    scan, the CRT anchored on the CRT start session's day t3
+    scan but never before the pre-op scan (day 0 then: the pre-op frame is
+    the state before that day's events, so it still precedes the
+    resection), the CRT anchored on the CRT start session's day t3
     (N_FRACTIONS fractions at t3 + 7 w + d, ``fraction_offsets``;
     CONCOMITANT_DAYS daily TMZ days from t3), the adjuvant cycles from
     ADJUVANT_DELAY_DAYS after the last CRT day in ADJUVANT_CYCLE_DAYS
@@ -1387,8 +1581,8 @@ def build_timeline(sessions: Sequence[Session], protocol: Protocol) -> Timeline:
     are not used (``PROTOCOL_ANCHOR``).
 
     Raises:
-        ValueError: The resection falls before the pre-op scan or after
-            the CRT start.
+        ValueError: The post-op scan is not after the pre-op scan day, or
+            the resection is not before the CRT start.
     """
     sessions = tuple(sessions)
     preop = sessions[0]
@@ -1400,9 +1594,12 @@ def build_timeline(sessions: Sequence[Session], protocol: Protocol) -> Timeline:
     crt = crt_start_session(sessions)
     offset = {s.id: (s.date - preop.date).days for s in sessions}
     horizon = max(offset.values())
-    resection = offset[postop.id] - RESECTION_DAYS_BEFORE_POSTOP
-    if resection < 0:
-        raise ValueError(f"the resection ({resection} days after the pre-op scan) precedes the pre-op scan.")
+    if offset[postop.id] <= 0:
+        raise ValueError(
+            f"the post-op scan {postop.id} ({offset[postop.id]} days after the pre-op scan) must be after the pre-op "
+            "scan day: the resection lies between the two."
+        )
+    resection = max(offset[postop.id] - RESECTION_DAYS_BEFORE_POSTOP, 0)
     if resection >= offset[crt.id]:
         raise ValueError(f"the resection (day {resection}) is not before the CRT start (day {offset[crt.id]}).")
     rt_all = fraction_offsets(offset[crt.id], protocol.n_fractions)
@@ -1450,7 +1647,11 @@ def format_timeline(timeline: Timeline) -> str:
     for s in timeline.sessions:
         flag = " (date approximate)" if s.approximate else ""
         events.append((timeline.snapshot_offsets[s.id], 0, f"scan {s.id} ({s.label}){flag}: snapshot"))
-    events.append((timeline.resection_offset, 1, f"resection ({RESECTION_DAYS_BEFORE_POSTOP} days before the post-op scan)"))
+    before = timeline.resection_to_postop_days
+    resection_note = f"{before} day{'' if before == 1 else 's'} before the post-op scan"
+    if timeline.resection_offset == 0:
+        resection_note += ", on the pre-op scan day"
+    events.append((timeline.resection_offset, 1, f"resection ({resection_note})"))
     rt, conc = timeline.rt_offsets, timeline.concomitant_offsets
     events.append((timeline.crt_start_offset, 2, f"CRT start ({timeline.crt_session_id}, CRT day 0): RT fraction 1 of {N_FRACTIONS}, TMZ {timeline.concomitant_dose:g} mg/m^2 day 1 of {CONCOMITANT_DAYS}"))
     if rt:
@@ -1682,9 +1883,11 @@ def run_config(
     config.update({key: value for key, value in base.items() if key != SOLVER_KEY})
     config.update(space.overrides)
     values = dict(values)
-    seed_positions = seed_positions_entry(values)
+    # Without the seed factors (the design step's nominal config, built from
+    # no values) the base config's seed is kept.
+    if all(key in values for key in SEED_KEYS):
+        config[SEED_POSITIONS_KEY] = seed_positions_entry(values)
     config.update(values)
-    config["gaussian_seed_positions"] = seed_positions
     config.update({key: str(path) for key, path in data.tissue.items()})
     config["resection_cavity"] = {"segmentation": str(data.segmentations[data.cavity_session]), "label": LABEL_CAVITY}
     config["rt_dose"] = str(data.dose)
@@ -1729,18 +1932,61 @@ def make_design(
     Check the patient's data (STEP 0), build the timeline, sample the
     Saltelli design and write the sweep directory (everything but the
     runs) for the solver of ``solver_mode`` (SOLVER_MODES; the base config
-    must name its class). Refuses to overwrite an existing directory.
+    must name its class). A dose map with negative values is replaced by
+    a clipped copy inside the sweep directory (``nonnegative_dose``).
+    Refuses to overwrite an existing directory; a design that fails
+    leaves no directory behind.
 
     Returns:
         The sweep directory <output_dir>/<name>.
     """
     if solver_mode not in SOLVER_MODES:
         raise ValueError(f"unknown solver mode {solver_mode!r}; known: {list(SOLVER_MODES)}.")
-    cls = SOLVER_MODES[solver_mode]
-    regions = SOLVER_REGIONS[solver_mode]
     sweep_dir = Path(output_dir) / name
     if sweep_dir.exists():
         raise FileExistsError(f"{sweep_dir} exists; a design is never overwritten.")
+    sweep_dir.mkdir(parents=True)
+    try:
+        write_design(
+            sweep_dir,
+            search_space_path,
+            config_path,
+            name,
+            log2_n,
+            seed,
+            threshold_mode,
+            patient,
+            patient_root,
+            session_labels,
+            sessions,
+            solver_mode,
+        )
+    except BaseException:
+        shutil.rmtree(sweep_dir)  # created above, by this call
+        raise
+    return sweep_dir
+
+
+def write_design(
+    sweep_dir: Path,
+    search_space_path: str | Path,
+    config_path: str | Path,
+    name: str,
+    log2_n: int,
+    seed: int,
+    threshold_mode: str,
+    patient: str,
+    patient_root: str | Path,
+    session_labels: str | Path,
+    sessions: str,
+    solver_mode: str,
+) -> None:
+    """The design of ``make_design``, written into its new, empty sweep
+    directory (the clipped dose copy first, when the dose map needs one:
+    the data checks and the design-time solver read the file the runs
+    will read)."""
+    cls = SOLVER_MODES[solver_mode]
+    regions = SOLVER_REGIONS[solver_mode]
     config_path = Path(config_path).resolve()
     search_space_path = Path(search_space_path).resolve()
     session_labels = Path(session_labels).resolve()
@@ -1750,7 +1996,7 @@ def make_design(
     for s in all_sessions:
         print(f"  {s.id:<8}{s.label:<10}{s.date}{'*' if s.approximate else ''}")
     selected = select_sessions(all_sessions, parse_sessions(sessions))
-    data = patient_files(patient_root, patient, selected)
+    data, dose_clipping = nonnegative_dose(patient_files(patient_root, patient, selected), sweep_dir)
     checks = check_patient_data(data)
     protocol = protocol_from_config(base)
     timeline = build_timeline(data.sessions, protocol)
@@ -1836,7 +2082,9 @@ def make_design(
         "solver": solver_record(solver_mode),
         "regions": list(regions),
         "label_conventions": label_conventions(solver_mode),
+        "objective": objective_record([s.record() for s in data.sessions], solver_mode),
         "data_checks": checks,
+        "dose_clipping": dose_clipping,
         "protocol": protocol.record(),
         "timeline": timeline.record(),
         "threshold_mode": threshold_mode,
@@ -1885,7 +2133,6 @@ def make_design(
         "created": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "argv": list(sys.argv),
     }
-    sweep_dir.mkdir(parents=True, exist_ok=False)
     for sub in ("configs", "logs", "runs"):
         (sweep_dir / sub).mkdir()
     shutil.copyfile(search_space_path, sweep_dir / "search_space.json")
@@ -1897,7 +2144,6 @@ def make_design(
         record = by_row[run]
         config = run_config(base, space, solver_values(space, record), data, timeline, float(record[PREOP_TIME_FACTOR]))
         write_config(config, sweep_dir / "configs" / f"{run}.json")
-    return sweep_dir
 
 
 def read_config_from_mapping(config: Mapping[str, Any]) -> dict[str, Any]:
@@ -1910,12 +2156,30 @@ def read_config_from_mapping(config: Mapping[str, Any]) -> dict[str, Any]:
 def analysed_qois(prefixes: Sequence[str], threshold_mode: str, regions: Sequence[str] = REGIONS) -> list[str]:
     """The analysed QoI columns: per session the threshold QoIs of the
     regions, the profiled ones, in sampled mode the fixed-threshold ones,
-    and the analysed field QoIs; then the per-run QoIs."""
+    and the analysed field QoIs; then the per-run QoIs; then the objective
+    QoIs (``objective_analysed_qois``)."""
     per_session = [*threshold_qoi_names(regions), *star_qoi_names(regions)]
     if threshold_mode == "sampled":
         per_session += fixed_qoi_names(regions)
     per_session += FIELD_ANALYSED_QOIS
-    return [f"{prefix}{name}" for prefix in prefixes for name in per_session] + list(RUN_QOIS)
+    return [
+        *(f"{prefix}{name}" for prefix in prefixes for name in per_session),
+        *RUN_QOIS,
+        *objective_analysed_qois(prefixes, regions),
+    ]
+
+
+def sweep_analysed_qois(spec: Mapping[str, Any]) -> list[str]:
+    """
+    The analysed QoIs of a sweep directory: spec.json's analysed_qois,
+    followed by the objective QoIs it does not list (a design written
+    before 2026-11-20 lists none; the QoI step computes them for every
+    design, so its sweep can be scored and analysed again without a new
+    design).
+    """
+    listed = list(spec["analysed_qois"])
+    objective = objective_analysed_qois([s["prefix"] for s in spec_sessions(spec)], spec_regions(spec))
+    return listed + [name for name in objective if name not in listed]
 
 
 def session_qoi_names(threshold_mode: str, regions: Sequence[str] = REGIONS) -> list[str]:
@@ -1923,7 +2187,7 @@ def session_qoi_names(threshold_mode: str, regions: Sequence[str] = REGIONS) -> 
     names = [*threshold_qoi_names(regions), *star_qoi_names(regions)]
     if threshold_mode == "sampled":
         names += fixed_qoi_names(regions)
-    return names + FIELD_QOIS
+    return names + FIELD_QOIS + objective_session_qoi_names(regions)
 
 
 def qoi_columns(prefixes: Sequence[str], threshold_mode: str, solver_mode: str = DEFAULT_SOLVER_MODE) -> list[str]:
@@ -1938,6 +2202,8 @@ def qoi_columns(prefixes: Sequence[str], threshold_mode: str, solver_mode: str =
         "success",
         *row_threshold_columns(solver_mode),
         *RUN_QOIS,
+        *OBJECTIVE_QOIS,
+        *objective_threshold_columns(regions),
         *(f"{prefix}{name}" for prefix in prefixes for name in session_qoi_names(threshold_mode, regions)),
         *CARRIED_COLUMNS,
     ]
@@ -2143,11 +2409,22 @@ def distinct_runs(design: Sequence[Mapping[str, Any]]) -> dict[str, Mapping[str,
     return runs
 
 
-def run_sweep(sweep_dir: str | Path, gpus: Sequence[str], jobs_per_gpu: int = 1) -> dict[str, int]:
+def run_sweep(
+    sweep_dir: str | Path, gpus: Sequence[str], jobs_per_gpu: int = 1, blocks: int | None = None
+) -> dict[str, int]:
     """
     Run every distinct run that is not done yet, one subprocess per run,
     on the given GPU slots (a thread per slot pulling from a queue; the
     atlas's run loop with the patient's runs and snapshots).
+
+    Args:
+        blocks: Only the runs of the first ``blocks`` Saltelli blocks
+            (base points; the design is ordered by block), None for all.
+            The qoi and analyze steps work on a sweep run this far: the
+            unfinished runs' rows are failed rows and the analysis keeps
+            the complete blocks, itself a Saltelli design of the first
+            ``blocks`` points of the Sobol' sequence. A later call
+            without the limit runs the rest.
 
     Returns:
         Counts: skipped (already successful), ok, failed.
@@ -2155,6 +2432,10 @@ def run_sweep(sweep_dir: str | Path, gpus: Sequence[str], jobs_per_gpu: int = 1)
     sweep_dir = Path(sweep_dir)
     spec = read_json(sweep_dir / "spec.json")
     runs = distinct_runs(read_csv(sweep_dir / "design.csv"))
+    if blocks is not None:
+        if blocks < 1:
+            raise ValueError(f"--blocks must be at least 1, got {blocks}.")
+        runs = {name: record for name, record in runs.items() if int(record["row"]) < blocks}
     pending: list[str] = []
     counts = {"skipped": 0, "ok": 0, "failed": 0}
     for name in runs:
@@ -2171,7 +2452,8 @@ def run_sweep(sweep_dir: str | Path, gpus: Sequence[str], jobs_per_gpu: int = 1)
         queue.put(name)
     print(
         f"{len(pending)} runs to do ({counts['skipped']} done already; {len(runs)} distinct runs of "
-        f"{spec['n_rows']} rows) on {len(slots)} slot(s): {'CPU' if not gpus else 'GPU ' + ','.join(gpus)}",
+        f"{spec['n_rows']} rows{'' if blocks is None else f', the first {blocks} of {spec['N']} blocks'}) "
+        f"on {len(slots)} slot(s): {'CPU' if not gpus else 'GPU ' + ','.join(gpus)}",
         flush=True,
     )
     status_path = sweep_dir / "run_status.csv"
@@ -2350,6 +2632,57 @@ def load_session_references(
     return session_references(segmentations, sessions, preop_core_labels)
 
 
+def objective_session_references(
+    segmentations: Sequence[NDArray],
+    sessions: Sequence[Mapping[str, Any]],
+    resection_cavity: NDArray,
+    preop_core_labels: Sequence[int] = CORE_LABELS,
+) -> list[Reference]:
+    """
+    The objective's reference masks (the fit's): ``session_references``
+    of the sessions' raw label volumes with, in every later session, the
+    resection cavity (the post-op session's label-4 voxels, which the
+    solver keeps empty) excluded as well, i.e. valid = the QoIs' valid
+    without the resection cavity, and the core, the whole and the
+    necrotic masks restricted to it. The pre-op session excludes nothing.
+    The pre-op core labels are CORE_LABELS for both solvers: the
+    two-species objective scores the union of its thresholded P and N
+    against the necrotic and the enhancing tumour before the surgery.
+    """
+    cavity = np.asarray(resection_cavity, dtype=bool)
+    out: list[Reference] = []
+    for reference, session in zip(session_references(segmentations, sessions, preop_core_labels), sessions, strict=True):
+        if session["label"] == LABEL_PREOP:
+            out.append(reference)
+            continue
+        if cavity.shape != reference.valid.shape:
+            raise ValueError(f"resection cavity shape {cavity.shape} differs from {session['id']}'s {reference.valid.shape}.")
+        valid = reference.valid & ~cavity
+        out.append(
+            Reference(
+                session=reference.session,
+                core=reference.core & valid,
+                whole=reference.whole & valid,
+                valid=valid,
+                n_cavity=int((~valid).sum()),
+                n_relabelled=reference.n_relabelled,
+                necrotic=None if reference.necrotic is None else reference.necrotic & valid,
+            )
+        )
+    return out
+
+
+def load_objective_references(sessions: Sequence[Mapping[str, Any]]) -> list[Reference]:
+    """``objective_session_references`` of the sessions' segmentation files
+    (records with "id", "label" and "segmentation"), the resection cavity
+    being the label-LABEL_CAVITY voxels of the session labelled postop."""
+    segmentations = [load_segmentation(session["segmentation"])[0] for session in sessions]
+    postop = [segmentation for segmentation, session in zip(segmentations, sessions, strict=True) if session["label"] == LABEL_POSTOP]
+    if len(postop) != 1:
+        raise ValueError(f"expected one session labelled {LABEL_POSTOP} (the resection cavity's source), got {len(postop)}.")
+    return objective_session_references(segmentations, sessions, postop[0] == LABEL_CAVITY)
+
+
 def dice(a: NDArray, b: NDArray) -> float:
     """The Dice coefficient of two boolean masks: NaN when both are
     empty, 0 when one is."""
@@ -2361,6 +2694,32 @@ def dice(a: NDArray, b: NDArray) -> float:
     if n_a == 0 or n_b == 0:
         return 0.0
     return 2.0 * int((a & b).sum()) / (n_a + n_b)
+
+
+def dice_pair(model: NDArray, reference: NDArray, epsilon: float) -> tuple[float, float]:
+    """
+    The plain and the soft Dice of two boolean masks, from one count of
+    their voxels: ``dice`` (2 overlap / (model + reference), 0 when one
+    mask is empty, NaN when both are) and the soft Dice of the objective,
+    (2 overlap + epsilon) / (model + reference + epsilon), epsilon > 0 in
+    voxels like the counts (``soft_dice_epsilon_voxels``; 1 when both
+    masks are empty, epsilon / (model + epsilon) against an empty
+    reference).
+    """
+    model = np.asarray(model, dtype=bool)
+    reference = np.asarray(reference, dtype=bool)
+    n_model, n_reference = int(model.sum()), int(reference.sum())
+    overlap = int((model & reference).sum()) if n_model and n_reference else 0
+    total = n_model + n_reference
+    plain = 2.0 * overlap / total if total else float("nan")
+    soft = (2.0 * overlap + epsilon) / (total + epsilon)
+    return plain, soft
+
+
+def soft_dice_epsilon_voxels(zooms: Sequence[float], epsilon_ml: float = SOFT_DICE_EPSILON_ML) -> float:
+    """The soft Dice's epsilon in voxels of the given size in mm (0.5 mL
+    is 500 voxels at 1 mm)."""
+    return 1000.0 * float(epsilon_ml) / float(np.prod(np.asarray(zooms, dtype=np.float64)))
 
 
 def surface(mask: NDArray) -> NDArray:
@@ -2556,6 +2915,269 @@ def profiled_qois(densities: Mapping[str, NDArray], reference: Reference, region
     return out
 
 
+# --- the fit's objective as QoIs ---
+
+
+def objective_weights(sessions: Sequence[Mapping[str, Any]]) -> dict[str, float]:
+    """
+    The objective's session weights by session id (the fit's default
+    --session-weights): 1 per later session and PREOP_SESSION_WEIGHT for
+    the pre-op session (1 when it is the only session).
+
+    Args:
+        sessions: Records with "id" and "label".
+    """
+    weights = {str(session["id"]): 1.0 for session in sessions}
+    for session in sessions:
+        if session["label"] == LABEL_PREOP:
+            weights[str(session["id"])] = PREOP_SESSION_WEIGHT if len(weights) > 1 else 1.0
+    return weights
+
+
+def model_core_mask(
+    core_field: NDArray, necrotic_field: NDArray | None, preop: bool, core_threshold: float, necrotic_threshold: float
+) -> NDArray:
+    """
+    The objective's model core at a threshold pair (before the valid
+    mask): the core density at or above core_threshold, joined in the
+    pre-op session with the necrotic density at or above
+    necrotic_threshold when the necrotic region is scored (core+necrotic:
+    the thresholded P or the thresholded N against the pre-op labels 1
+    and 3).
+    """
+    mask = np.asarray(core_field) >= float(core_threshold)
+    if necrotic_field is not None and preop:
+        mask = mask | (np.asarray(necrotic_field) >= float(necrotic_threshold))
+    return mask
+
+
+def weighted_session_mean(values: Sequence[Any], weights: Sequence[float]) -> NDArray:
+    """
+    The weighted mean over sessions (the leading axis; each value a
+    number or a threshold grid), a session whose value is NaN dropped from
+    that entry's mean with its weight; NaN where no session has a finite
+    value.
+    """
+    stack = np.asarray([np.asarray(value, dtype=np.float64) for value in values])
+    column = np.asarray(weights, dtype=np.float64).reshape((-1,) + (1,) * (stack.ndim - 1))
+    finite = np.isfinite(stack)
+    numerator = np.where(finite, stack * column, 0.0).sum(axis=0)
+    denominator = (finite * column).sum(axis=0)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        return np.where(denominator > 0, numerator / np.where(denominator > 0, denominator, 1.0), np.nan)
+
+
+def region_mean(mean_core: Any, mean_necrotic: Any) -> NDArray:
+    """
+    The core+necrotic objective from the two regions' session means: their
+    equal-weight mean, a region with a NaN mean left out (NaN when both
+    are). mean_necrotic (a number, or the necrotic grid) is broadcast
+    along the last axis of mean_core (a number, or the core x necrotic
+    grid).
+    """
+    mean_core = np.asarray(mean_core, dtype=np.float64)
+    necrotic = np.broadcast_to(np.asarray(mean_necrotic, dtype=np.float64), mean_core.shape)
+    finite_core, finite_necrotic = np.isfinite(mean_core), np.isfinite(necrotic)
+    numerator = np.where(finite_core, mean_core, 0.0) + np.where(finite_necrotic, necrotic, 0.0)
+    denominator = finite_core.astype(np.float64) + finite_necrotic.astype(np.float64)
+    return np.where(denominator > 0, numerator / np.maximum(denominator, 1.0), np.nan)
+
+
+@dataclass(frozen=True)
+class ObjectiveTerms:
+    """
+    One session's soft-Dice terms of the objective (``session_objective_terms``).
+
+    Attributes:
+        core_grid: The core's soft Dice over OBJECTIVE_GRID_CORE; with the
+            necrotic region over OBJECTIVE_GRID_CORE x
+            THRESHOLD_GRID_NECROTIC (only the pre-op session depends on
+            the necrotic threshold, through ``model_core_mask``).
+        necrotic_grid: The necrotic region's soft Dice over
+            THRESHOLD_GRID_NECROTIC, NaN in a session without a necrotic
+            label; None without the region.
+        core_rows: The core's soft Dice at each row's thresholds.
+        necrotic_rows: The necrotic region's at each row's necrotic
+            threshold (NaN without a necrotic label); None without the
+            region.
+    """
+
+    core_grid: NDArray
+    necrotic_grid: NDArray | None
+    core_rows: list[float]
+    necrotic_rows: list[float] | None
+
+
+def session_objective_terms(
+    densities: Mapping[str, NDArray],
+    reference: Reference,
+    preop: bool,
+    zooms: Sequence[float],
+    row_thresholds: Sequence[Mapping[str, float]],
+    regions: Sequence[str] = REGIONS,
+) -> ObjectiveTerms:
+    """
+    The soft Dice (``dice_pair`` with SOFT_DICE_EPSILON_ML) of one
+    session's objective regions, on the objective's threshold grids and at
+    the rows' thresholds: the model core (``model_core_mask``) against the
+    reference core and, with the necrotic region, the thresholded necrotic
+    density against the necrotic reference (NaN, the session dropped from
+    the necrotic mean, in a session without a necrotic label).
+
+    Args:
+        densities: The session's region densities (``region_densities``),
+            on any box holding every mask.
+        reference: The session's OBJECTIVE reference on the same box
+            (``objective_session_references``).
+        preop: Whether the session is the pre-op one.
+        zooms: Voxel size per axis in mm (the epsilon's voxel count).
+        row_thresholds: Per row, region -> threshold.
+        regions: The design's regions.
+    """
+    epsilon = soft_dice_epsilon_voxels(zooms)
+    necrotic_scored = REGION_NECROTIC in regions
+    core = np.asarray(densities[REGION_CORE])
+    necrotic = np.asarray(densities[REGION_NECROTIC]) if necrotic_scored else None
+    valid = reference.valid
+
+    def core_score(core_threshold: float, necrotic_threshold: float) -> float:
+        model = model_core_mask(core, necrotic, preop, core_threshold, necrotic_threshold) & valid
+        return dice_pair(model, reference.core, epsilon)[1]
+
+    if necrotic_scored and preop:
+        core_grid = np.array([[core_score(tc, tn) for tn in THRESHOLD_GRID_NECROTIC] for tc in OBJECTIVE_GRID_CORE])
+    else:
+        # The necrotic threshold does not enter the core mask.
+        core_grid = np.array([core_score(tc, 0.0) for tc in OBJECTIVE_GRID_CORE])
+        if necrotic_scored:
+            core_grid = np.repeat(core_grid[:, None], len(THRESHOLD_GRID_NECROTIC), axis=1)
+    core_rows = [
+        core_score(float(thresholds[REGION_CORE]), float(thresholds[REGION_NECROTIC]) if necrotic_scored else 0.0)
+        for thresholds in row_thresholds
+    ]
+    if not necrotic_scored:
+        return ObjectiveTerms(core_grid, None, core_rows, None)
+    necrotic_reference = reference_mask(reference, REGION_NECROTIC)
+    if necrotic_reference.any():
+
+        def necrotic_score(threshold: float) -> float:
+            return dice_pair((necrotic >= float(threshold)) & valid, necrotic_reference, epsilon)[1]
+
+        necrotic_grid = np.array([necrotic_score(t) for t in THRESHOLD_GRID_NECROTIC])
+        necrotic_rows = [necrotic_score(thresholds[REGION_NECROTIC]) for thresholds in row_thresholds]
+    else:
+        necrotic_grid = np.full(len(THRESHOLD_GRID_NECROTIC), np.nan)
+        necrotic_rows = [float("nan")] * len(row_thresholds)
+    return ObjectiveTerms(core_grid, necrotic_grid, core_rows, necrotic_rows)
+
+
+def objective_qois(
+    terms: Sequence[ObjectiveTerms],
+    weights: Sequence[float],
+    prefixes: Sequence[str],
+    regions: Sequence[str] = REGIONS,
+) -> tuple[dict[str, float], list[dict[str, float]]]:
+    """
+    The objective QoIs of one run from its sessions' terms (the module
+    docstring's Objective QoIs), the fit's J: the weighted mean over the
+    sessions (``weighted_session_mean``) of the core's soft Dice, with the
+    necrotic region the equal-weight mean of that and the necrotic
+    region's session mean (``region_mean``).
+
+    Args:
+        terms: Per session, in session order.
+        weights: The sessions' weights (``objective_weights``).
+        prefixes: The sessions' column prefixes.
+        regions: The design's regions.
+
+    Returns:
+        (shared, per_row): shared holds objective_star (the maximum over
+        the objective's threshold grid, the first grid value on a tie:
+        core ascending, then necrotic ascending), the profiled thresholds
+        (``objective_threshold_columns``) and per session
+        objective_dice_star_<region>; per_row holds objective (at the
+        row's thresholds) and per session objective_dice_<region>.
+    """
+    necrotic_scored = REGION_NECROTIC in regions
+    nan = float("nan")
+    value = weighted_session_mean([t.core_grid for t in terms], weights)
+    if necrotic_scored:
+        value = region_mean(value, weighted_session_mean([t.necrotic_grid for t in terms], weights))
+    shared: dict[str, float] = {"objective_star": nan, **{name: nan for name in objective_threshold_columns(regions)}}
+    for prefix in prefixes:
+        shared.update({f"{prefix}objective_dice_star_{region}": nan for region in objective_regions(regions)})
+    finite = np.isfinite(value)
+    if finite.any():
+        flat = int(np.flatnonzero(finite.ravel() & (value.ravel() >= np.nanmax(value)))[0])
+        index = np.unravel_index(flat, value.shape)
+        shared["objective_star"] = float(value[index])
+        shared[f"objective_{CORE_THRESHOLD_FACTOR}_star"] = float(OBJECTIVE_GRID_CORE[index[0]])
+        if necrotic_scored:
+            shared[f"objective_{NECROTIC_THRESHOLD_FACTOR}_star"] = float(THRESHOLD_GRID_NECROTIC[index[1]])
+        for prefix, session_terms in zip(prefixes, terms, strict=True):
+            shared[f"{prefix}objective_dice_star_{REGION_CORE}"] = float(session_terms.core_grid[index])
+            if necrotic_scored:
+                shared[f"{prefix}objective_dice_star_{REGION_NECROTIC}"] = float(session_terms.necrotic_grid[index[1]])
+    per_row: list[dict[str, float]] = []
+    for i in range(len(terms[0].core_rows)):
+        row_value = weighted_session_mean([t.core_rows[i] for t in terms], weights)
+        if necrotic_scored:
+            row_value = region_mean(row_value, weighted_session_mean([t.necrotic_rows[i] for t in terms], weights))
+        row: dict[str, float] = {"objective": float(row_value)}
+        for prefix, session_terms in zip(prefixes, terms, strict=True):
+            row[f"{prefix}objective_dice_{REGION_CORE}"] = float(session_terms.core_rows[i])
+            if necrotic_scored:
+                row[f"{prefix}objective_dice_{REGION_NECROTIC}"] = float(session_terms.necrotic_rows[i])
+        per_row.append(row)
+    return shared, per_row
+
+
+def objective_record(sessions: Sequence[Mapping[str, Any]], solver_mode: str = DEFAULT_SOLVER_MODE) -> dict[str, Any]:
+    """The spec.json / qoi_summary.json record of the objective QoIs: the
+    loss, the Dice, the session weights, the grids, the masks, the columns."""
+    regions = SOLVER_REGIONS[solver_mode]
+    record: dict[str, Any] = {
+        "source": (
+            "the objective J of scripts/patient_cmaes_fit.py at its defaults (--objective full, the solver's default "
+            "--loss, the default --session-weights); loss = 1 - J"
+        ),
+        "loss": OBJECTIVE_LOSSES[solver_mode],
+        "dice": {
+            "mode": "soft",
+            "formula": (
+                "(2 overlap + epsilon) / (model + reference + epsilon): the volumes of the thresholded model mask, of "
+                "the reference mask and of their overlap; 1 when both masks are empty"
+            ),
+            "epsilon_ml": SOFT_DICE_EPSILON_ML,
+        },
+        "sessions": [str(session["id"]) for session in sessions],
+        "weights": objective_weights(sessions),
+        "preop_session_weight": PREOP_SESSION_WEIGHT,
+        "grid_core": list(OBJECTIVE_GRID_CORE),
+        "references": (
+            f"the QoIs' masks with, in every later session, the post-op session's label {LABEL_CAVITY} voxels (the "
+            f"solver's resection cavity) excluded as well; reference core: labels {list(CORE_LABELS)} in the pre-op "
+            f"session, {list(POSTOP_CORE_LABELS)} afterwards"
+        ),
+        "qois": {
+            "objective": "J at the row's thresholds",
+            "objective_star": "J at the profiled thresholds (the maximum over the grid; the fit's J)",
+            "thresholds": objective_threshold_columns(regions),
+            "per_session": objective_session_qoi_names(regions),
+        },
+    }
+    if REGION_NECROTIC in regions:
+        record["grid_necrotic"] = list(THRESHOLD_GRID_NECROTIC)
+        record["rule"] = (
+            "J = the equal-weight mean of the core's weighted session mean (pre-op: thresholded P or thresholded N "
+            f"against labels {list(CORE_LABELS)}; later: thresholded P against label {LABEL_ENHANCING}) and the necrotic "
+            f"region's (thresholded N against label {LABEL_NECROTIC}; a session without a necrotic label is dropped)"
+        )
+    else:
+        record["rule"] = "J = the weighted mean over the sessions of the core's soft Dice"
+    return record
+
+
 def field_qois(density: NDArray, zooms: Sequence[float], seed_voxel: Sequence[int], wm: NDArray) -> dict[str, float]:
     """The atlas's threshold-free QoIs of a field (FIELD_QOIS and
     voxel_volume, from ``compute_qois``)."""
@@ -2576,6 +3198,15 @@ def _cached_references(sessions: Sequence[Mapping[str, Any]], preop_core_labels:
     return _REFERENCE_CACHE[key]
 
 
+def _cached_objective_references(sessions: Sequence[Mapping[str, Any]]) -> list[Reference]:
+    """The design's objective reference masks (``load_objective_references``),
+    cached per process on the segmentation files."""
+    key = ("objective", *(str(session["segmentation"]) for session in sessions))
+    if key not in _REFERENCE_CACHE:
+        _REFERENCE_CACHE[key] = load_objective_references(sessions)
+    return _REFERENCE_CACHE[key]
+
+
 def session_records(
     densities: Mapping[str, NDArray],
     moment: NDArray,
@@ -2587,14 +3218,19 @@ def session_records(
     threshold_mode: str,
     min_threshold: float,
     regions: Sequence[str] = REGIONS,
-) -> tuple[dict[str, float], list[dict[str, float]]]:
+    objective_reference: Reference | None = None,
+    preop: bool = False,
+) -> tuple[dict[str, float], list[dict[str, float]], ObjectiveTerms | None]:
     """
     The QoIs of one session for the rows sharing its run: the run-level
     QoIs (``star_qoi_names``, in sampled mode the fixed-threshold
     ``fixed_qoi_names``, FIELD_QOIS of the moment field and voxel_volume)
     and, per row, the ``threshold_qoi_names`` at that row's thresholds;
     everything but the field QoIs on the crop box of the whole density
-    (``crop_box``, which holds every region's masks).
+    (``crop_box``, which holds every region's masks); with an objective
+    reference, the session's terms of the objective on the same box
+    (``session_objective_terms``; the objective's masks lie inside the
+    QoIs').
 
     Args:
         densities: The session's region densities (``region_densities``)
@@ -2602,20 +3238,33 @@ def session_records(
         moment: The field the moment QoIs are computed on (MOMENT_FIELD).
         row_thresholds: Per row, region -> threshold.
         regions: The regions scored, in order.
+        objective_reference: The session's objective reference
+            (``objective_session_references``); None skips the terms.
+        preop: Whether the session is the pre-op one (the objective's
+            core rule).
 
     Returns:
-        (shared, per_row), unprefixed names.
+        (shared, per_row, objective terms or None), unprefixed names.
     """
     box = crop_box(densities[REGION_WHOLE], reference, min_threshold)
     cropped = {region: np.asarray(densities[region])[box] for region in regions}
-    cropped_reference = Reference(
-        reference.session,
-        reference.core[box],
-        reference.whole[box],
-        reference.valid[box],
-        reference.n_cavity,
-        reference.n_relabelled,
-        None if reference.necrotic is None else reference.necrotic[box],
+
+    def crop_reference(full: Reference) -> Reference:
+        return Reference(
+            full.session,
+            full.core[box],
+            full.whole[box],
+            full.valid[box],
+            full.n_cavity,
+            full.n_relabelled,
+            None if full.necrotic is None else full.necrotic[box],
+        )
+
+    cropped_reference = crop_reference(reference)
+    terms = (
+        None
+        if objective_reference is None
+        else session_objective_terms(cropped, crop_reference(objective_reference), preop, zooms, row_thresholds, regions)
     )
     shared = profiled_qois(cropped, cropped_reference, regions)
     if threshold_mode == "sampled":
@@ -2626,7 +3275,7 @@ def session_records(
         threshold_qois(cropped, cropped_reference, zooms, {region: float(thresholds[region]) for region in regions})
         for thresholds in row_thresholds
     ]
-    return shared, per_row
+    return shared, per_row, terms
 
 
 def run_qoi_records(
@@ -2646,7 +3295,8 @@ def run_qoi_records(
     profiled mode, the sampled ones in sampled mode;
     ``row_threshold_columns``), the carried columns of result.json and,
     for a successful run with every session field of QOI_FIELDS, the
-    session QoIs under the session prefixes and dice_mean_core. A run
+    session QoIs under the session prefixes, dice_mean_core and the
+    objective QoIs (``objective_qois``). A run
     without a session's field is recorded as failed for every row.
 
     Args:
@@ -2690,12 +3340,14 @@ def run_qoi_records(
     row_thresholds = [{region: float(r[REGION_THRESHOLD_COLUMNS[region]]) for region in regions} for r in records]
     dice_core_postop: list[list[float]] = [[] for _ in records]
     references = _cached_references(sessions, PREOP_CORE_LABELS[solver_mode])
-    for session, reference in zip(sessions, references, strict=True):
+    objective_references = _cached_objective_references(sessions)
+    objective_terms: list[ObjectiveTerms] = []
+    for session, reference, objective_reference in zip(sessions, references, objective_references, strict=True):
         prefix = session["prefix"]
         loaded = {field: _load_field(path, wm.shape, wm_zooms) for field, path in files[session["id"]].items()}
         arrays = {field: density for field, (density, _) in loaded.items()}
         zooms = next(iter(loaded.values()))[1]
-        shared, per_row = session_records(
+        shared, per_row, terms = session_records(
             region_densities(arrays, solver_mode),
             arrays[MOMENT_FIELD[solver_mode]],
             reference,
@@ -2706,15 +3358,24 @@ def run_qoi_records(
             threshold_mode,
             min_threshold,
             regions,
+            objective_reference,
+            session["label"] == LABEL_PREOP,
         )
+        objective_terms.append(terms)
         for record, own, collected in zip(records, per_row, dice_core_postop):
             record.update({f"{prefix}{name}": value for name, value in shared.items() if name != "voxel_volume"})
             record.update({f"{prefix}{name}": value for name, value in own.items()})
             record["voxel_volume"] = shared["voxel_volume"]
             if session["label"] != LABEL_PREOP and np.isfinite(own["dice_core"]):
                 collected.append(own["dice_core"])
-    for record, collected in zip(records, dice_core_postop):
+    weights = objective_weights(sessions)
+    objective_shared, objective_rows = objective_qois(
+        objective_terms, [weights[s["id"]] for s in sessions], [s["prefix"] for s in sessions], regions
+    )
+    for record, collected, objective_row in zip(records, dice_core_postop, objective_rows, strict=True):
         record["dice_mean_core"] = float(np.mean(collected)) if collected else float("nan")
+        record.update(objective_shared)
+        record.update(objective_row)
         record["success"] = True
     return records
 
@@ -2846,10 +3507,12 @@ def qoi_summary(
         "solver": solver_record(solver_mode),
         "regions": list(regions),
         "label_conventions": label_conventions(solver_mode),
+        "objective": objective_record(spec_sessions(spec), solver_mode),
         "mass_floor_voxels": MASS_FLOOR_VOXELS,
         "n_nan_dice_mean_core": sum(1 for r in successes if not np.isfinite(as_float(r.get("dice_mean_core")))),
+        "n_nan_objective": sum(1 for r in successes if not np.isfinite(as_float(r.get("objective")))),
         "per_session": per_session,
-        "per_qoi": {qoi: response_accounting(records, qoi, n_blocks, size) for qoi in spec["analysed_qois"]},
+        "per_qoi": {qoi: response_accounting(records, qoi, n_blocks, size) for qoi in sweep_analysed_qois(spec)},
     }
 
 
@@ -2862,13 +3525,19 @@ def analyze_sweep(
     """
     Analyse every analysed QoI of a sweep directory with the atlas's
     ``analyze_response``: sobol.csv, sobol_summary.json and the figures
-    (the atlas's ``analyze_sweep`` over spec.json's analysed_qois).
+    (the atlas's ``analyze_sweep`` over ``sweep_analysed_qois``: spec.json's
+    analysed_qois and the objective QoIs; an objective QoI the qoi.csv does
+    not hold, one written before 2026-11-20, is skipped).
     """
     sweep_dir = Path(sweep_dir)
     spec = read_json(sweep_dir / "spec.json")
     names: list[str] = list(spec["factor_names"])
     qoi_records = read_csv(sweep_dir / "qoi.csv")
-    analysed: list[str] = list(spec["analysed_qois"])
+    listed = set(spec["analysed_qois"])
+    analysed: list[str] = [qoi for qoi in sweep_analysed_qois(spec) if qoi in listed or (qoi_records and qoi in qoi_records[0])]
+    missing = len(sweep_analysed_qois(spec)) - len(analysed)
+    if missing:
+        print(f"{missing} objective QoI(s) are not in qoi.csv (written before they existed; rerun the qoi step): skipped", flush=True)
     results: dict[str, dict[str, Any]] = {}
     rows: list[dict[str, Any]] = []
     n_blocks, size = int(spec["N"]), int(spec["block_size"])
@@ -2884,7 +3553,11 @@ def analyze_sweep(
         values = qoi_values(qoi_records, qoi)
         result = analyze_response(values, names, n_blocks, False, n_bootstrap, seed)
         if result is None:
-            print(f"  {qoi}: fewer than two complete blocks, skipped", flush=True)
+            print(
+                f"  {qoi}: fewer than two complete blocks, or one value on every A and B row (zero variance, the "
+                "indices are undefined): skipped",
+                flush=True,
+            )
             summary["qois"][qoi] = {**accounting, "skipped": True}
             continue
         results[qoi] = result
@@ -2934,6 +3607,10 @@ def _add_design_args(parser: argparse.ArgumentParser) -> None:
 def _add_run_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--gpus", default=DEFAULT_GPUS, help="comma-separated CUDA device ids; '' = CPU only")
     parser.add_argument("--jobs-per-gpu", type=int, default=DEFAULT_JOBS_PER_GPU, help="slots per GPU (CPU: parallel workers)")
+    parser.add_argument(
+        "--blocks", type=int, default=None,
+        help="run only the first BLOCKS Saltelli blocks of the design (default: all); qoi and analyze then use the complete blocks",
+    )
 
 
 def _add_qoi_args(parser: argparse.ArgumentParser) -> None:
@@ -3024,6 +3701,11 @@ def design_command(args: argparse.Namespace) -> Path:
         f"radiotherapy: {spec['timeline']['n_rt_fractions']} fractions within the run, dose map maximum "
         f"{spec['rt_dose_max_gy']:.4g} Gy total ({spec['rt_dose_per_fraction_max_gy']:.3g} Gy per fraction)"
     )
+    objective = spec["objective"]
+    print(
+        f"objective QoIs: the fit's loss {objective['loss']} (soft Dice, epsilon {objective['dice']['epsilon_ml']:g} mL) "
+        f"over {objective['sessions']} with weights {objective['weights']}"
+    )
     print(f"analysed QoIs: {len(spec['analysed_qois'])}")
     return sweep_dir
 
@@ -3063,7 +3745,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
     if args.command == "run":
         gpus = [g.strip() for g in args.gpus.split(",") if g.strip()]
-        counts = run_sweep(args.sweep_dir, gpus, args.jobs_per_gpu)
+        counts = run_sweep(args.sweep_dir, gpus, args.jobs_per_gpu, args.blocks)
         return 1 if counts["failed"] else 0
     if args.command == "qoi":
         qoi_command(Path(args.sweep_dir), args.workers)
@@ -3073,7 +3755,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
     sweep_dir = design_command(args)
     gpus = [g.strip() for g in args.gpus.split(",") if g.strip()]
-    counts = run_sweep(sweep_dir, gpus, args.jobs_per_gpu)
+    counts = run_sweep(sweep_dir, gpus, args.jobs_per_gpu, args.blocks)
     qoi_command(sweep_dir, args.workers)
     analyze_sweep(sweep_dir, args.n_bootstrap, args.bootstrap_seed)
     return 1 if counts["failed"] else 0

@@ -195,9 +195,9 @@ def test_timeline_adjuvant_cycles_and_truncation(t3: int):
     assert short.n_concomitant_dropped == 42 - 8
     assert short.adjuvant_cycles == ()
     # A post-op scan within three days of the pre-op one puts the resection
-    # before the pre-op scan; a CRT start needs a follow-up after the post-op scan.
-    with pytest.raises(ValueError, match="precedes"):
-        psa.build_timeline(_sessions(preop, {"ses-02": 2, "ses-03": t3}, {"ses-02": "postop"}), PROTOCOL)
+    # on the pre-op scan day; a CRT start needs a follow-up after the post-op scan.
+    early = psa.build_timeline(_sessions(preop, {"ses-02": 2, "ses-03": t3}, {"ses-02": "postop"}), PROTOCOL)
+    assert early.resection_offset == 0
     with pytest.raises(ValueError, match="no followup"):
         psa.build_timeline(_sessions(preop, {"ses-02": 45, "ses-03": 43}, {"ses-02": "postop"}), PROTOCOL)
 
@@ -488,8 +488,8 @@ def test_search_space_modes():
     assert meta["cheap_factors"] == ["core_threshold", "edema_threshold_ratio"]
     assert sampled.factors["core_threshold"].scale == "linear" and sampled.factors["edema_threshold_ratio"].high == 0.6
     assert set(psa.analysed_qois(["ses01_"], "profiled")) < set(psa.analysed_qois(["ses01_"], "sampled"))
-    assert len(psa.analysed_qois(["ses01_", "ses02_"], "profiled")) == 2 * (10 + 4 + 5) + 1
-    assert len(psa.analysed_qois(["ses01_"], "sampled")) == 10 + 4 + 10 + 5 + 1
+    assert len(psa.analysed_qois(["ses01_", "ses02_"], "profiled")) == 2 * (10 + 4 + 5 + 2) + 1 + 2
+    assert len(psa.analysed_qois(["ses01_"], "sampled")) == 10 + 4 + 10 + 5 + 2 + 1 + 2
     with pytest.raises(ValueError, match="threshold mode"):
         psa.read_patient_search_space(SEARCH_SPACE, "fixed")
 

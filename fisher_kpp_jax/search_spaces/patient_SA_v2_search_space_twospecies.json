@@ -44,7 +44,7 @@
   },
   "diffusivity_ratio": {
     "min": 1.0,
-    "max": 100.0,
+    "max": 1000.0,
     "scale": "log"
   },
   "chemo_kill_rate": {

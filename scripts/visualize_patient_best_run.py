@@ -33,8 +33,10 @@ Core threshold. --core-threshold logged (the default) takes the best
 row's core_threshold column (sampled mode records it per row; in
 profiled mode the column is absent and the script falls back to infer);
 for a fit it is the re-solve's profiled core threshold, so the
-per-session Dice equals the fit's dice_core_star (printed next to it and
-recorded as fit_dice_core) when the fit was scored with the current
+per-session Dice equals the fit's (soft_dice_core_star and
+dice_core_star, the first printed next to it for a fit scored with the
+soft Dice, the second otherwise; recorded as fit_soft_dice_core and
+fit_dice_core) when the fit was scored with the current
 masks (its spec.json's label_conventions equal FIT_LABEL_CONVENTIONS;
 a note is printed otherwise). A fit's masks are
 patient_cmaes_fit.fit_session_references: the ones below with the
@@ -61,6 +63,22 @@ nothing before the first session, so at each session it equals the
 session's model core volume and in between it carries the last scan's
 mask forward.
 
+Dice. The panels and the page title of the model figure show the Dice
+the CMA-ES objective averages, on the masks above: the soft Dice
+(2 overlap + epsilon) / (model + reference + epsilon)
+(patient_sensitivity_analysis.dice_pair; 1 when both masks are empty),
+labelled "soft Dice core". A fit takes its own epsilon and session
+weights (spec.json's objective.dice and objective.weights); a fit scored
+with the plain Dice (no objective.dice entry, fits before 2026-11-20)
+shows that one, labelled "Dice core", NaN in a session with both masks
+empty. A sweep run takes the objective's current definitions
+(SOFT_DICE_EPSILON_ML, ``objective_weights``: pre-op 2, each later
+session 1). The page title is the mean of the panels' values under those
+session weights (a NaN session and a session outside the objective left
+out), the weights named in brackets; for a fit with the core loss at the
+logged threshold it is the fit's J. The plain Dice is still printed and
+recorded (dice_core).
+
 Schedule. --schedule current (the default) rebuilds the clinical
 timeline from spec.json's sessions and protocol doses with the patient
 script's schedule constants as they are now (``build_timeline``) and
@@ -86,7 +104,8 @@ and a volume-vs-time panel below in model days (the seed is day 0, the
 pre-op scan at the row's preop_time) with the treatment events marked
 (fisher_kpp_jax.util.mark_treatment_events; --yscale LOW HIGH fixes the
 panel's y limits in mL in every figure, for figures to be compared side
-by side); no figure title (the run,
+by side); the segmentation figure has no title, the model figure's page
+title is the mean Dice of the paragraph above (the run,
 its parameters and the threshold are in run_summary.json and
 config.json):
   segmentations   the session's labels overlaid in the palette of
@@ -101,8 +120,17 @@ config.json):
                   labels) as a red contour and, in every post-op and
                   follow-up panel, the resection cavity (the post-op
                   session's label 4, the one the solver removed) outlined
-                  in the palette's green, both named in a legend above
-                  the panels ("observed core", "resection cavity"); the
+                  in the palette's green, and in every panel one blue
+                  cross per seed origin (the centre of each Gaussian seed
+                  kernel of the config's gaussian_seed_positions: the
+                  voxel int(fraction * n) per axis on the displayed grid,
+                  the solver's seed voxel at resolution factor 1) at its
+                  in-plane position, so an origin on another slice is
+                  shown projected onto the displayed one (the slice
+                  offsets are printed and recorded); all three are named
+                  in a legend above the panels ("observed core",
+                  "resection cavity", "seed origin (projected onto the
+                  slice)"); the
                   Dice's full exclusion (the session's own cavity and the
                   earlier sessions' cavities as well) is not drawn;
                   below, the model core
@@ -112,15 +140,19 @@ config.json):
                   scan's mask) as a dashed black line through them (the
                   resection line is solid red), the reference
                   core volumes as hollow red circles, and the
-                  per-session Dice in each panel
+                  per-session Dice of the objective in each panel
+                  ("soft Dice core", or "Dice core" for a fit scored
+                  with the plain one)
 Written into <output-dir>/<run-name>/ (exist_ok=False, nothing outside
 it): config.json, result.json, initial_cell_density.nii.gz and
 final_cell_density.nii.gz (fisher_kpp_jax.Result.save), the session
 frames <session>_cell_density.nii.gz, segmentations.pdf/.png,
 model.pdf/.png and run_summary.json (the best row, or the fit's best
 restart and evaluation, and its criterion
-value, the threshold and how it was chosen, the slice, per session the
-model moment, post-op day, recorded day, Dice, model and reference core
+value, the threshold and how it was chosen, the objective's Dice, its
+session weights and the weighted mean of the title, the slice, the seed
+origins' voxels and their slice offsets from it, per session the
+model moment, post-op day, recorded day, plain and soft Dice, model and reference core
 volume, excluded cavity and relabelled voxel counts, and with
 --volume-curve the snapshot days and volumes of the curve).
 
@@ -170,6 +202,7 @@ from numpy.typing import NDArray  # noqa: E402
 from scipy.ndimage import center_of_mass  # noqa: E402
 
 from fisher_kpp_jax import StuppFKPPSolver, read_config  # noqa: E402
+from fisher_kpp_jax.base import SEED_POSITIONS_KEY  # noqa: E402
 from fisher_kpp_jax.config import jsonable  # noqa: E402
 from fisher_kpp_jax.util import mark_treatment_events  # noqa: E402
 from patient_sensitivity_analysis import (  # noqa: E402
@@ -183,15 +216,20 @@ from patient_sensitivity_analysis import (  # noqa: E402
     PREOP_TIME_FACTOR,
     Protocol,
     Reference,
+    SOFT_DICE_EPSILON_ML,
     Session,
     build_timeline,
     dice,
+    dice_pair,
     check_preop_labels,
     load_segmentation,
+    objective_weights,
     run_snapshots,
     session_references,
     session_snapshot_days,
     snapshot_file,
+    soft_dice_epsilon_voxels,
+    weighted_session_mean,
 )
 from patient_cmaes_fit import OBJECTIVE_SCOPES, fit_session_references, same_label_conventions  # noqa: E402
 from sensitivity_analysis import as_float, read_csv, read_json, round_field, write_json  # noqa: E402
@@ -233,6 +271,12 @@ OBSERVED_CORE_CONTOUR_COLOR = "red"
 CONTOUR_LEGEND: dict[str, tuple[Any, float]] = {
     "observed core": (OBSERVED_CORE_CONTOUR_COLOR, 1.2),
     "resection cavity": (CAVITY_OUTLINE_COLOR, 1.2),
+}
+# model.pdf: one blue cross per seed origin (the centre of a Gaussian seed
+# kernel) at its in-plane position, whichever slice the origin lies on.
+SEED_LEGEND_LABEL = "seed origin (projected onto the slice)"
+SEED_MARKER: dict[str, Any] = {
+    "marker": "+", "color": "blue", "markersize": 11, "markeredgewidth": 2.0, "linestyle": "none",
 }
 # segmentations.pdf: the segmented core volumes in red.  model.pdf: the
 # model in black (filled squares, the dashed curve), the segmented core
@@ -457,6 +501,20 @@ def session_title(session: dict[str, Any], postop_day: int) -> str:
     return f"{session['id']} {session['label']} (day {postop_day})"
 
 
+def weights_note(sessions: list[dict[str, Any]], weights: list[float]) -> str:
+    """The session weights of the mean Dice in a few words, for the page
+    title and the log."""
+    if len(sessions) == 1:
+        return "one session"
+    preop = [w for s, w in zip(sessions, weights, strict=True) if s["label"] == LABEL_PREOP]
+    later = [w for s, w in zip(sessions, weights, strict=True) if s["label"] != LABEL_PREOP]
+    if len(preop) == 1 and later and len(set(later)) == 1:
+        if preop[0] == later[0]:
+            return "equal session weights"
+        return f"objective weights: pre-op {preop[0]:g}, each later session {later[0]:g}"
+    return "the objective's session weights"
+
+
 def _figure(n_panels: int, n_col: int) -> tuple[Any, list[Any], Any]:
     """The shared layout: n_panels axes in rows of n_col plus one wide axis
     below for the volume curve. The figure is as wide as n_col panels
@@ -561,21 +619,36 @@ def render_model(
     yscale: tuple[float, float] | None = None,
     model_label: str = "model core at scan (cavity excluded)",
     colorbar_label: str = "cell density",
+    seed_voxels: NDArray | None = None,
+    dice_label: str = "Dice core",
+    title: str | None = None,
 ) -> None:
     """The model figure: per session the segmented tumour core of the
     display labels (necrotic + enhancing, red) and, in every session but
     the pre-op one, the resection cavity (the post-op session's label-4
     mask, green) over the field, the two contours named in a frameless
     legend above the panels; the volume curve is drawn only when given.
+    seed_voxels, (n, 3) voxel indices on the fields' grid, are marked in
+    every panel with one blue cross each at the in-plane position (an
+    origin on another slice is projected onto slice z) and named in the
+    legend; None draws none.
+    dices are the per-session values written into the panels, dice_label
+    their name there ("Dice core", "soft Dice core"); title, when given, is
+    the page title, set as the legend's title above its entries.
     model_label and colorbar_label name the per-session volume markers and
     the field (scripts/copy_last_eval.py passes its prediction masks)."""
     fig, axes, (bottom, colorbar_ax) = _figure(len(sessions), n_col)
+    handles = [
+        Line2D([], [], color=color, linewidth=width, label=label) for label, (color, width) in CONTOUR_LEGEND.items()
+    ]
+    if seed_voxels is not None:
+        seed_voxels = np.asarray(seed_voxels, dtype=np.int64).reshape(-1, 3)
+        handles.append(Line2D([], [], label=SEED_LEGEND_LABEL, **SEED_MARKER))
+    # The page title is the legend's title: one artist above the panels, so
+    # the layout reserves room for both (a suptitle would overlap the legend).
     fig.legend(
-        handles=[
-            Line2D([], [], color=color, linewidth=width, label=label)
-            for label, (color, width) in CONTOUR_LEGEND.items()
-        ],
-        loc="outside upper center", ncol=len(CONTOUR_LEGEND), fontsize=10, frameon=False,
+        handles=handles, loc="outside upper center", ncol=len(handles), fontsize=10, frameon=False,
+        title=title, title_fontproperties={"size": 14, "weight": "bold"},
     )
     image = None
     cavity = np.rot90(np.asarray(resection_cavity, dtype=bool)[:, :, z])
@@ -595,9 +668,12 @@ def render_model(
             )
         if session["label"] != LABEL_PREOP and cavity.any():
             ax.contour(cavity.astype(float), levels=[0.5], colors=[CAVITY_OUTLINE_COLOR], linewidths=1.2)
+        if seed_voxels is not None:
+            # np.rot90 maps array (i, j) to image row (ny - 1 - j), column i.
+            ax.plot(seed_voxels[:, 0], field.shape[1] - 1 - seed_voxels[:, 1], **SEED_MARKER)
         ax.set_title(session_title(session, day), fontsize=12, fontweight="bold", pad=8)
         ax.text(
-            0.02, 0.02, f"Dice core {value:.2f}", transform=ax.transAxes, color="white", fontsize=10, va="bottom"
+            0.02, 0.02, f"{dice_label} {value:.2f}", transform=ax.transAxes, color="white", fontsize=10, va="bottom"
         )
         ax.axis("off")
     if image is not None:
@@ -621,6 +697,7 @@ def render_model(
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     fit_logged_dice: dict[str, float] = {}
+    fit_logged_soft: dict[str, float] = {}
     if args.fit_dir is not None:
         fit_dir = Path(args.fit_dir)
         spec = read_json(fit_dir / "spec.json")
@@ -645,6 +722,17 @@ def main(argv: list[str] | None = None) -> int:
             for sid, v in resolved["per_session"].items()
             if v.get("dice_core_star") is not None
         }
+        fit_logged_soft = {
+            sid: float(v["soft_dice_core_star"])
+            for sid, v in resolved["per_session"].items()
+            if v.get("soft_dice_core_star") is not None
+        }
+        # The Dice the fit's objective averages and its session weights; a
+        # fit scored with the plain Dice (before the soft one) records no
+        # "dice" entry.
+        dice_record = spec["objective"].get("dice") or {}
+        soft_epsilon_ml = float(dice_record["epsilon_ml"]) if dice_record.get("mode") == "soft" else None
+        session_weights = {str(sid): float(weight) for sid, weight in spec["objective"]["weights"].items()}
         default_name = f"best_{spec['name']}_restart{objective['restart']}_eval{objective['eval_id']}"
         origin: dict[str, Any] = {
             "fit_dir": str(fit_dir.resolve()),
@@ -669,6 +757,9 @@ def main(argv: list[str] | None = None) -> int:
             raise FileNotFoundError(f"run config {config_path} not found (pass --run-root).")
         criterion, criterion_value = args.criterion, as_float(row[args.criterion])
         recorded_threshold = logged_threshold(row)
+        # A sweep run is scored as the fit's objective is defined now.
+        soft_epsilon_ml = SOFT_DICE_EPSILON_ML
+        session_weights = objective_weights(spec["patient"]["sessions"])
         default_name = f"best_{run_name_sweep}"
         origin = {"sweep_dir": str(sweep_dir.resolve()), "best_row": row["row_name"], "best_run": run_name_sweep}
         print(f"best row {row['row_name']} (run {run_name_sweep}): {criterion} = {criterion_value:.4f}")
@@ -729,6 +820,11 @@ def main(argv: list[str] | None = None) -> int:
     shape = tuple(int(n) for n in frames.shape[1:])
     voxel_volume_ml = float(np.prod(np.asarray(params["voxel_size_mm"], dtype=np.float64))) / 1000.0
     print(f"solve ({result.n_steps} steps, {times.size} frames): {result.wall_time_s:.1f} s")
+    # The seed origins on the displayed grid: int(fraction * n) per axis,
+    # the solver's rule (its seed voxels when the resolution factor is 1).
+    seed_voxels = (
+        np.asarray(params[SEED_POSITIONS_KEY], dtype=np.float64).reshape(-1, 3) * np.asarray(shape, dtype=np.float64)
+    ).astype(np.int64)
 
     # Per session: the recorded frame (saved as the sweep saves it), the
     # reference masks, the display labels and the background.
@@ -804,10 +900,21 @@ def main(argv: list[str] | None = None) -> int:
         threshold, threshold_source = float(args.core_threshold), "given"
     print(f"core threshold {threshold:g} ({threshold_source}); reference core: necrotic + enhancing pre-op, enhancing post-op")
 
-    dices = [dice((f >= threshold) & r.valid, r.core) for f, r in zip(fields, references, strict=True)]
-    model_volumes = [
-        float(((f >= threshold) & r.valid).sum()) * voxel_volume_ml for f, r in zip(fields, references, strict=True)
-    ]
+    model_masks = [(f >= threshold) & r.valid for f, r in zip(fields, references, strict=True)]
+    dices = [dice(mask, r.core) for mask, r in zip(model_masks, references, strict=True)]
+    # The panels and the page title show the Dice the objective averages:
+    # its soft Dice (the epsilon in voxels of the run's grid), or the plain
+    # Dice of a fit scored with that.
+    soft_dices: list[float] | None = None
+    shown_dices, dice_name = dices, "Dice core"
+    if soft_epsilon_ml is not None:
+        epsilon_voxels = soft_dice_epsilon_voxels(params["voxel_size_mm"], soft_epsilon_ml)
+        soft_dices = [dice_pair(mask, r.core, epsilon_voxels)[1] for mask, r in zip(model_masks, references, strict=True)]
+        shown_dices, dice_name = soft_dices, "soft Dice core"
+    weights = [float(session_weights.get(s["id"], 0.0)) for s in sessions]
+    mean_dice = float(weighted_session_mean(shown_dices, weights))
+    mean_note = weights_note(sessions, weights)
+    model_volumes = [float(mask.sum()) * voxel_volume_ml for mask in model_masks]
     reference_volumes = [float(r.core.sum()) * voxel_volume_ml for r in references]
     curve_times: NDArray | None = None
     curve_volumes: NDArray | None = None
@@ -828,12 +935,25 @@ def main(argv: list[str] | None = None) -> int:
     if not preop_core.any():
         raise ValueError("the pre-op reference core is empty; pass --slice-z.")
     z = args.slice_z if args.slice_z is not None else int(round(center_of_mass(preop_core)[2]))
+    seed_slice_offsets = [int(k) - z for k in seed_voxels[:, 2]]
+    print(
+        f"seed origins at voxels {seed_voxels.tolist()}; slice offsets from the displayed slice {z}: "
+        f"{seed_slice_offsets}"
+    )
     session_moments = [float(moments[s["id"]]) for s in sessions]
     session_postop_days = postop_days_of(spec["patient"]["sessions"], sessions)
-    for session, value, mv, rv in zip(sessions, dices, model_volumes, reference_volumes, strict=True):
-        logged = fit_logged_dice.get(session["id"])
+    fit_logged = fit_logged_dice if soft_dices is None else fit_logged_soft
+    for session, plain, value, mv, rv in zip(sessions, dices, shown_dices, model_volumes, reference_volumes, strict=True):
+        logged = fit_logged.get(session["id"])
         fit_note = "" if logged is None else f" (fit {logged:.3f})"
-        print(f"  {session['id']}: Dice core {value:.3f}{fit_note}, model {mv:.2f} mL, segmented {rv:.2f} mL")
+        plain_note = "" if soft_dices is None else f", plain Dice {plain:.3f}"
+        print(
+            f"  {session['id']}: {dice_name} {value:.3f}{fit_note}{plain_note}, model {mv:.2f} mL, segmented {rv:.2f} mL"
+        )
+    print(
+        f"mean {dice_name} {mean_dice:.4f} ({mean_note})"
+        + (f"; the fit's {FIT_CRITERION} {criterion_value:.4f}" if args.fit_dir is not None else "")
+    )
 
     render_segmentations(
         run_dir / "segmentations", sessions, labels, backgrounds, z, session_moments, session_postop_days,
@@ -841,8 +961,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     render_model(
         run_dir / "model", sessions, fields, resection_cavity, labels, backgrounds, z, threshold,
-        args.display_threshold, session_moments, session_postop_days, dices, model_volumes, reference_volumes,
-        curve_times, curve_volumes, params, stopping_time, args.columns, args.yscale,
+        args.display_threshold, session_moments, session_postop_days, shown_dices, model_volumes, reference_volumes,
+        curve_times, curve_volumes, params, stopping_time, args.columns, args.yscale, seed_voxels=seed_voxels,
+        dice_label=dice_name, title=f"mean {dice_name} {mean_dice:.3f} ({mean_note})",
     )
     write_json(
         run_dir / "run_summary.json",
@@ -856,8 +977,14 @@ def main(argv: list[str] | None = None) -> int:
             "objective_scope": "preop" if preop_only else "full",
             "core_threshold": threshold,
             "core_threshold_source": threshold_source,
+            "objective_dice": "plain" if soft_dices is None else "soft",
+            "soft_dice_epsilon_ml": soft_epsilon_ml,
+            "session_weights": {s["id"]: w for s, w in zip(sessions, weights, strict=True)},
+            "mean_objective_dice_core": mean_dice,
             "schedule": schedule,
             "slice_z": z,
+            "seed_voxels": seed_voxels.tolist(),
+            "seed_slice_offsets": seed_slice_offsets,
             "voxel_volume_ml": voxel_volume_ml,
             "dt": result.dt,
             "n_steps": result.n_steps,
@@ -878,10 +1005,14 @@ def main(argv: list[str] | None = None) -> int:
                     "background": str(session_background(patient_root, patient, s)),
                     "file": snapshot_file(s["id"]),
                     **({"fit_dice_core": fit_logged_dice[s["id"]]} if s["id"] in fit_logged_dice else {}),
+                    **({} if soft_dices is None else {"soft_dice_core": soft_dices[k]}),
+                    **({"fit_soft_dice_core": fit_logged_soft[s["id"]]} if s["id"] in fit_logged_soft else {}),
                 }
-                for s, m, pd, d, v, mv, rv, r in zip(
-                    sessions, session_moments, session_postop_days, recorded_days, dices, model_volumes,
-                    reference_volumes, references, strict=True,
+                for k, (s, m, pd, d, v, mv, rv, r) in enumerate(
+                    zip(
+                        sessions, session_moments, session_postop_days, recorded_days, dices, model_volumes,
+                        reference_volumes, references, strict=True,
+                    )
                 )
             ],
             **(

@@ -1,0 +1,19 @@
+{
+  "solver": "FKPPSolver",
+  "_note": "Variant of patient_fit_search_space.json (2026-11-11) for scripts/patient_cmaes_fit.py: the white-to-gray-matter diffusivity ratio diffusivity_ratio is fixed at 1000 instead of 10. Every other entry (the ten factors with their ranges, scales and order, and the fixed values rt_alpha_beta_ratio, chemo_decay_rate, gaussian_seed_scale) is that file's, and its notes (_growth_band, _seed_band, _seed_position, _clock, _chemo, _radiotherapy, _scales, _units, _sources) apply here unchanged, except where they give the ratio as 10. Pass this file with --search-space; the format is the one described in that file's _note. The factors and their order are unchanged, so the unit cube and its centre are those of patient_fit_search_space.json.",
+  "_diffusivity_ratio": "diffusivity_ratio is a solver parameter written directly into every run config (a fixed value of this file overrides the base config's): the face diffusivity is white_matter_diffusivity * (wm + gm / diffusivity_ratio), so 1000 is the top of the range of patient_fit_search_space_diffusivity_ratio.json (1-1000, where the ratio is fitted). At 1000 the gray-matter front, of width front_width_mm / sqrt(1000) = 0.03-0.25 mm over the range of front_width_mm, is narrower than a voxel of the 1 mm grid everywhere and is not resolved, so this file is growth confined to white matter rather than a calibrated slow gray-matter front. The front parametrisation is unchanged: front_speed_mm_per_day and front_width_mm are the speed and width of the front in white matter. The fixed step count is not affected: the largest face diffusivity stays at most white_matter_diffusivity wherever wm + gm <= 1, and the solver raises the count itself where its stability estimate is stricter.",
+  "front_speed_mm_per_day": {"min": 0.03, "max": 0.25, "scale": "log"},
+  "front_width_mm": {"min": 1.0, "max": 8.0, "scale": "log"},
+  "seed_sigma_mm": {"min": 2.0, "max": 16.0, "scale": "log"},
+  "seed_peak_density": {"min": 0.5, "max": 1.0, "scale": "linear"},
+  "growth_length_mm": {"min": 0.21, "max": 50.0, "scale": "log"},
+  "seed_bbox_x": {"min": 0.0, "max": 1.0, "scale": "linear"},
+  "seed_bbox_y": {"min": 0.0, "max": 1.0, "scale": "linear"},
+  "seed_bbox_z": {"min": 0.0, "max": 1.0, "scale": "linear"},
+  "rt_alpha": {"min": 1e-05, "max": 0.1, "scale": "log"},
+  "chemo_kill_rate": {"min": 1e-05, "max": 0.01, "scale": "log"},
+  "diffusivity_ratio": 1000.0,
+  "rt_alpha_beta_ratio": 8.0,
+  "chemo_decay_rate": 9.24,
+  "gaussian_seed_scale": 1.0
+}

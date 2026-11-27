@@ -19,7 +19,8 @@ unfinished fit ends early. A fit with several restarts is drawn restart
 after restart along that axis with a vertical hairline at each restart.
 
 Factor colours follow the factor's group, the same in every row whatever
-the seed count (growth: front speed, front width, growth length; seed
+the seed count (growth: front speed, front width, growth length and, when
+fitted, the diffusivity ratio; seed
 shape: seed sigma, seed peak; treatment: rt_alpha, chemo kill rate; one
 group per seed position, seed_bbox_x/y/z[_n]); members of a group differ by
 line style. The colours are the first eight categorical slots of the
@@ -81,7 +82,7 @@ SIGMA_STYLE = (0, (7, 2))  # long dashes: sigma, black, apart from the coloured 
 # the three fixed groups (seed n -> slot 3 + n - 1), so a group keeps its colour
 # whether a fit has one seed or several.
 FIXED_GROUPS: dict[str, list[str]] = {
-    "growth": ["front_speed_mm_per_day", "front_width_mm", "growth_length_mm"],
+    "growth": ["front_speed_mm_per_day", "front_width_mm", "growth_length_mm", "diffusivity_ratio"],
     "seed shape": ["seed_sigma_mm", "seed_peak_density"],
     "treatment": ["rt_alpha", "chemo_kill_rate"],
 }

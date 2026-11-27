@@ -99,7 +99,11 @@ queue exit with 1. --dry-run evaluates each start once under <name>_dryrun;
 those names are not skipped or resumed, so an existing one stops the queue in
 the same way: remove it before repeating the dry run.
 --list prints the jobs with a time estimate and starts nothing: REFERENCE_MINUTES
-of fit_tum149_2026-10-29 scaled by n_steps alone, one GPU, so a rough number.
+of fit_tum149_2026-10-29 (REFERENCE_GENERATIONS generations) scaled by n_steps
+and by the fit script's maximum number of generations, one GPU. It is the
+time of a restart that runs to that maximum, so a rough upper limit: the fit
+script's stop rule ends a restart earlier once the best loss so far has
+stalled and the search has contracted.
 """
 
 from __future__ import annotations
@@ -178,6 +182,7 @@ TSV_COLUMNS = ("subject", "session", "label", "date")
 
 # The --list estimate: fit_tum149_2026-10-29, 100 generations of 12, one GPU.
 REFERENCE_MINUTES = 168.4
+REFERENCE_GENERATIONS = 100
 REFERENCE_N_STEPS = 7500
 ESTIMATE_PREOP_TIME_MAX = 200
 ESTIMATE_STEPS_PER_DAY = 12
@@ -660,8 +665,10 @@ class Job:
 
     @property
     def estimated_hours(self) -> float:
+        """The hours of a restart that runs to the maximum number of generations (module docstring, Queue)."""
         n_steps = math.ceil(ESTIMATE_STEPS_PER_DAY * (ESTIMATE_PREOP_TIME_MAX + self.subject.horizon_days))
-        return REFERENCE_MINUTES * n_steps / REFERENCE_N_STEPS / 60.0
+        generations = int(patient_cmaes_fit.DEFAULT_GENERATIONS)
+        return REFERENCE_MINUTES * n_steps / REFERENCE_N_STEPS * generations / REFERENCE_GENERATIONS / 60.0
 
     def state(self) -> str:
         """new, finished, interrupted or broken (module docstring, Queue)."""
@@ -776,10 +783,13 @@ def queue_main(argv: Sequence[str]) -> int:
     states = {job.name: job.state() for job in jobs}
     print(f"{len(jobs)} job(s) on {gpus}; excluded {EXCLUDED_SUBJECTS}")
     for job in jobs:
-        print(f"  {job.name:<22} horizon {job.subject.horizon_days:>5} d  sessions {len(job.subject.sessions):>3}  ~{job.estimated_hours:5.1f} h  {states[job.name]}")
+        print(f"  {job.name:<22} horizon {job.subject.horizon_days:>5} d  sessions {len(job.subject.sessions):>3}  <~{job.estimated_hours:5.1f} h  {states[job.name]}")
     remaining = [job for job in jobs if states[job.name] != "finished"]
     hours = sum(job.estimated_hours for job in remaining)
-    print(f"estimate for the {len(remaining)} unfinished job(s): {hours:.0f} GPU-hours, about {hours / len(gpus):.0f} h on {len(gpus)} slot(s) (rough, module docstring)")
+    print(
+        f"estimate for the {len(remaining)} unfinished job(s): at most {hours:.0f} GPU-hours, about {hours / len(gpus):.0f} h on {len(gpus)} slot(s) "
+        "(rough; every restart run to the maximum number of generations, module docstring)"
+    )
     if args.list:
         return 0
 

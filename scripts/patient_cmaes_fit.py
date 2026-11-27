@@ -101,7 +101,20 @@ gained only 0.02 mean Dice over the fixed pair by it):
 dice_core_s(tau_c) = dice((u_s >= tau_c) & valid_s, core_s); per edema
 threshold tau_e of THRESHOLD_GRID_EDEMA (0.10..0.60, the SA's): dice_whole_s(tau_e)
 against the whole-tumour reference; both on the session's ``crop_box``
-(exact). The thresholds are PROFILED, one pair for all sessions:
+(exact). dice is the SOFT Dice (since 2026-11-20; ``dice_pair``,
+``Objective.dice``):
+  dice(model, reference) = (2 overlap + epsilon) / (model + reference + epsilon)
+with the volumes of the thresholded model mask, of the reference mask and
+of their overlap, and epsilon = SOFT_DICE_EPSILON_ML = 0.5 mL (500 voxels
+at 1 mm). It is 1 when both masks are empty and epsilon / (model + epsilon)
+for a model volume against an empty reference, so every session has a
+value and is counted, and model tumour in a session without a reference
+costs. The fits set up before scored the PLAIN Dice (the SA's ``dice``:
+2 overlap / (model + reference), 0 when one mask is empty, NaN when both
+are, the session then dropped from the mean); their fit directories (a
+spec.json without the objective's "dice" entry) keep it on --resume and
+resolve, and their losses are not comparable with the soft ones. The
+thresholds are PROFILED, one pair for all sessions:
   --loss core (default)  J = max over tau_c of the weighted mean over the
                          objective's sessions of dice_core_s(tau_c). The
                          edema threshold is profiled separately for
@@ -117,7 +130,7 @@ against the whole-tumour reference; both on the session's ``crop_box``
                          a third region, the NECROTIC tumour: per session
                          the reference necrotic_s is label 1 after the
                          cavity correction, the excluded cavity removed
-                         (``fit_session_references``, ``FitReference``);
+                         (``fit_session_references``);
                          per necrotic threshold tau_n of
                          THRESHOLD_GRID_NECROTIC (0.10..0.85, the edema
                          and the SA's core grids joined, lower than the
@@ -149,10 +162,13 @@ ses-01 and the later sessions; the pre-op session and every requested
 later session are simulated and recorded, and only the requested ones
 enter the sums; with --objective preop the pre-op session alone), weighted
 by --session-weights (ses-01=1,ses-02=1,...; default 1 per later session
-and PREOP_WEIGHT_RATIO (0.5) times their sum for the pre-op session, so
-by default the pre-op session weighs half as much as all later sessions
-combined; 1 for the pre-op session alone). A session whose Dice is NaN at a threshold (the model and
-the reference both empty, the SA's ``dice`` convention) is dropped from
+and PREOP_SESSION_WEIGHT (2) for the pre-op session, so by default the
+pre-op scan counts twice as much as one later scan; 1 for the pre-op
+session alone; until 2026-11-20 the default pre-op weight was 0.5 times
+the later sessions' summed weight). A session whose Dice is NaN at a threshold (with the plain
+Dice of the earlier fits: the model and the reference both empty; with
+the soft Dice only a session without a necrotic label, in the necrotic
+mean) is dropped from
 that threshold's mean with its weight (the mean is renormalised over the
 sessions with a finite Dice); a region whose mean is NaN at every
 threshold is left out of the core+whole objective; the number of
@@ -166,11 +182,15 @@ objective that is NaN (every session's Dice NaN everywhere) gets loss = 1
 as well and an error string. Per evaluation the record holds the profiled
 thresholds (core_threshold_star, edema_threshold_star,
 necrotic_threshold_star; NaN where the region is not scored), J, loss,
-per session the Dice of the regions at them (<ses>_dice_core_star,
+per session the PLAIN Dice of the regions at them (<ses>_dice_core_star,
 <ses>_dice_whole_star, <ses>_dice_necrotic_star; NaN where not scored or
-dropped), log_vol_ratio_core at them (the SA's ``threshold_qois``
+dropped, or both masks empty; the reported metric whatever Dice the
+objective scores, the one the visualisers recompute and the earlier fits
+logged), with the soft Dice also the soft Dice at them, the terms of J
+(<ses>_soft_dice_core_star, <ses>_soft_dice_whole_star,
+<ses>_soft_dice_necrotic_star), log_vol_ratio_core at them (the SA's ``threshold_qois``
 without distances; with core+necrotic the pre-op model core is the
-union above) and the Dice at the SA's fixed pair 0.6 / 0.3 and the fixed
+union above) and the plain Dice at the SA's fixed pair 0.6 / 0.3 and the fixed
 necrotic threshold 0.3 (<ses>_dice_core_fixed, <ses>_dice_whole_fixed,
 <ses>_dice_necrotic_fixed) for comparability with the sweeps. --loss
 defaults per solver (DEFAULT_LOSSES: standard core, twospecies
@@ -371,25 +391,60 @@ tuple comparison; (6) the start x0 itself is evaluated first (generation
 0, tag start) so that the incumbent exists from the first generation on
 and a restart is never worse than its start. Restarts run sequentially,
 each a fresh CMAES from its own start with --sigma0 (default 0.1; a
-comma-separated list gives one value per start) and --generations
-(default 100; a list likewise); --min-sigma stops a restart when
-sigma max(d) < min_sigma (default 0 = off). The optimizer state (m, sigma,
-C, ps, pc, gen, the rng state, the incumbent and its loss) is
+comma-separated list gives one value per start).
+
+Stop of a restart (``StopRule``), tested after every generation: the
+restart ends when BOTH hold (termination converged),
+  no progress   the best loss so far (the incumbent's, the start
+                evaluation included) fell by less than
+                --stop-loss-improvement (default 0.001) over the last
+                --stop-window generations (default 20): the value after
+                generation g - 20 minus the value after generation g, so
+                no restart ends before generation 20;
+  contracted    the largest per-factor standard deviation of the sampling
+                distribution, max_i sigma sqrt(C_ii) (``CMAES.spread``,
+                after the generation's update), is below --stop-spread
+                (default 0.01) in unit-cube coordinates: every factor is
+                pinned to within 1 % of its range.
+Neither test alone ends a restart: a stalled loss under a wide
+distribution is still searching, and a narrow distribution whose loss
+still falls is still descending. --generations (default 200; a
+comma-separated list gives one value per start) is the maximum: a restart
+that does not meet the rule, e.g. one whose step size never contracts,
+ends there (termination generations). --stop-window 0 switches the rule
+off, so that every restart runs its --generations. The termination and
+the last max_i sigma sqrt(C_ii) (final_max_spread) of every restart are in
+summary.json; the generation lines of the log print the spread as "max
+spread".
+
+The optimizer state (m, sigma,
+C, ps, pc, gen, the rng state, the incumbent and its loss, the best loss
+so far per generation for the no-progress test) is
 checkpointed to restart_<k>/state.npz after every generation; --resume
 continues an interrupted run from the last complete generation of the
 last incomplete restart (the evaluations.csv rows of the incomplete
 generation are discarded and redone; completed restarts are kept), with
-the starts of starts.json and the settings checked against spec.json.
+the starts of starts.json and the settings checked against spec.json
+(--generations and the three stop options included; a fit directory whose
+spec.json has no stop record ran without the rule and is resumed with
+--stop-window 0 and its own --generations).
 Resolution schedule (--resolution-schedule, default 0:1.0 = full
 resolution throughout): GIFT's format by generation fraction, e.g.
 0:0.5,0.8:1.0 = factor 0.5 from the start and 1.0 from 80 % of the
 restart's generations on (generation g runs at the factor of the last
-entry whose fraction is at most (g - 1) / generations). At every switch
+entry whose fraction is at most (g - 1) / generations, generations being
+the maximum --generations whether or not the stop rule ends the restart
+earlier). At every switch
 sigma is reset to the restart's sigma0, the incumbent is re-evaluated at
 the new factor (one extra evaluation, tag incumbent_reeval) and the
 incumbent is reset to it, so bests are never compared across factors;
 every row carries its factor, and a restart's best is the incumbent of
-its final factor.
+its final factor. The stop rule is tested in the schedule's last stage
+only, so that a restart always ends at its final factor, and its
+no-progress window counts from that stage's switch (the re-evaluated
+incumbent is its first value): with 0:0.5,0.8:1.0 and 200 generations the
+last stage begins at generation 161 and the rule can end the restart from
+generation 180 on.
 
 Starts. --init-from-sweep <sweep-dir> (default DEFAULT_SWEEP_DIR, a
 patient_sensitivity_analysis.py sweep of sub-01) with --top K (default 5):
@@ -442,7 +497,8 @@ nothing is written outside <output-dir>/<name>/):
                        (source, factors, fixed values, dropped factors), the
                        objective settings (mode, scope, sessions, weights,
                        grids), the parametrisation (clamp range, seed box,
-                       formulas, objective_scope), the CMA-ES settings, time_stepping
+                       formulas, objective_scope), the CMA-ES settings (the
+                       maximum generations and the stop rule among them), time_stepping
                        (n_steps, dt range and the design-time check per
                        resolution factor), workers, argv, created
   search_space.json    copy of the file used
@@ -466,7 +522,10 @@ nothing is written outside <output-dir>/<name>/):
                        <ses>_dice_core_star, <ses>_dice_whole_star,
                        <ses>_dice_necrotic_star, <ses>_log_vol_ratio_core,
                        <ses>_dice_core_fixed, <ses>_dice_whole_fixed,
-                       <ses>_dice_necrotic_fixed, n_steps, dt,
+                       <ses>_dice_necrotic_fixed, with the soft Dice
+                       <ses>_soft_dice_core_star,
+                       <ses>_soft_dice_whole_star and
+                       <ses>_soft_dice_necrotic_star, n_steps, dt,
                        solve_wall_time_s, wall_time_s, first_on_worker,
                        tag; tag is empty, start, incumbent_reeval or
                        dry_run; member is -1 for the start and the
@@ -474,11 +533,14 @@ nothing is written outside <output-dir>/<name>/):
     trace.npz          per generation: gen, xmean, sigma, C, ps, pc,
                        best_loss, mean_loss, n_failed, resolution_factor
                        (GIFT's trace without wandb)
-    state.npz          the resume checkpoint
+    state.npz          the resume checkpoint (with complete and the
+                       termination: converged, generations or interrupted)
   dry_run/evaluations.csv   the --dry-run rows
   summary.json         restarts ranked by best loss (best unit and physical
                        values, derived values, thresholds, per-session
-                       Dice, n_evaluations, wall time), the overall best
+                       Dice, n_evaluations, wall time, generations_max and
+                       generations_done, the termination, final_sigma and
+                       final_max_spread), the overall best
                        (restart, eval_id), the workers, the resolve record
   best/                written by resolve only: config.json (with the
                        evaluation's _fit record), result.json,
@@ -569,7 +631,12 @@ from patient_sensitivity_analysis import (  # noqa: E402
     LABEL_CONVENTIONS,
     LABEL_NECROTIC,
     LABEL_PREOP,
+    OBJECTIVE_CORE_THRESHOLD_FLOOR,
+    OBJECTIVE_GRID_CORE,
+    OBJECTIVE_LOSSES,
     PATIENT_VOLUME_KEYS,
+    PREOP_SESSION_WEIGHT,
+    SOFT_DICE_EPSILON_ML,
     THRESHOLD_GRID_CORE as SA_THRESHOLD_GRID_CORE,
     THRESHOLD_GRID_EDEMA,
     TIMELINE_FILE,
@@ -585,20 +652,24 @@ from patient_sensitivity_analysis import (  # noqa: E402
     check_preop_labels,
     comparable_label_conventions,
     crop_box,
-    dice,
+    dice_pair,
     distinct_runs,
     format_timeline,
     load_segmentation,
+    model_core_mask,
+    objective_session_references,
     parse_sessions,
     patient_files,
     patient_seed_geometry,
     protocol_from_config,
     read_config_from_mapping,
     read_session_labels,
+    region_mean,
     select_sessions,
-    session_references,
     session_snapshot_days,
     snapshot_file,
+    soft_dice_epsilon_voxels,
+    weighted_session_mean,
 )
 from sensitivity_analysis import (  # noqa: E402
     DEFAULT_CONFIG,
@@ -648,13 +719,16 @@ DEFAULT_SEARCH_SPACE = DEFAULT_SEARCH_SPACES[DEFAULT_SOLVER_MODE]
 DEFAULT_OUTPUT_DIR = Path("/mnt/Drive4/lucas/stupp_patient_fit")
 DEFAULT_SWEEP_DIR = Path("/mnt/Drive4/lucas/stupp_sensitivity_analysis_patient/sa_sub01_2026-09-16")
 DEFAULT_SESSIONS = "01-08"  # the objective's sessions, the pre-op one included (``split_sessions``)
-# The pre-op session's weight relative to the later objective sessions
-# combined (``parse_session_weights``): unless --session-weights names it,
-# the pre-op weight is PREOP_WEIGHT_RATIO times the sum of the later
-# sessions' weights (1 = as much as all later sessions together, 0.5 = half
-# of that; 1.0 from 2026-10-27 to 2026-10-28, 0.5 since). An objective of
-# the pre-op session alone weighs it 1.
-PREOP_WEIGHT_RATIO = 0.5
+# The definitions of the objective that the patient sensitivity analysis
+# scores as well are imported from scripts/patient_sensitivity_analysis.py
+# (its objective QoIs): PREOP_SESSION_WEIGHT, SOFT_DICE_EPSILON_ML,
+# OBJECTIVE_GRID_CORE with its floor, OBJECTIVE_LOSSES, ``dice_pair``,
+# ``model_core_mask``, ``objective_session_references``,
+# ``weighted_session_mean`` and ``region_mean``.
+# The pre-op session's weight (``parse_session_weights``): unless
+# --session-weights names it, the pre-op weight is PREOP_SESSION_WEIGHT (2,
+# against 1 per later session). An objective of the pre-op session alone
+# weighs it 1.
 # The fit's masks (``fit_session_references``, since 2026-09-28): the SA's,
 # with every later session's cavity also covering the post-op cavity (the
 # solver's resection cavity), so the region the model keeps empty is never
@@ -685,8 +759,15 @@ DEFAULT_MIN_START_DISTANCE = 0.25  # Euclidean distance in the unit cube between
 DEFAULT_PREOP_TIME_RANGE = "7,200"  # days
 DEFAULT_STEPS_PER_DAY = 12.0
 DEFAULT_SIGMA0 = "0.1"
-DEFAULT_GENERATIONS = "100"
-DEFAULT_MIN_SIGMA = 0.0
+DEFAULT_GENERATIONS = "200"  # the maximum per restart; the stop rule below usually ends a restart earlier
+# The automatic stop of a restart (``StopRule``, the module docstring's
+# CMA-ES section): both tests must hold after a generation.
+DEFAULT_STOP_WINDOW = 20  # generations of the no-progress test; 0 = no automatic stop
+DEFAULT_STOP_LOSS_IMPROVEMENT = 1e-3  # no progress: the best loss so far fell by less than this over the window
+DEFAULT_STOP_SPREAD = 1e-2  # contracted: max_i sigma sqrt(C_ii) below this (unit cube, 1 % of a factor's range)
+TERMINATION_INTERRUPTED = "interrupted"
+TERMINATION_CONVERGED = "converged"  # the stop rule held
+TERMINATION_GENERATIONS = "generations"  # the maximum was reached
 DEFAULT_SEED = 0
 DEFAULT_RESOLUTION_SCHEDULE = "0:1.0"
 DEFAULT_POPSIZE = "auto"
@@ -697,8 +778,18 @@ DEFAULT_LOSS = "core"
 # necrotic compartment to the necrotic label (core+necrotic, 2026-10-02):
 # under --loss core the fit switched necrosis off (fit_sub01_twospecies_2026-10-01:
 # the necrosis factors on their floors, N below 0.6 everywhere), because
-# that loss cannot reward necrotic cells.
-DEFAULT_LOSSES: dict[str, str] = {"standard": DEFAULT_LOSS, "twospecies": "core+necrotic"}
+# that loss cannot reward necrotic cells. OBJECTIVE_LOSSES is also the loss
+# the patient sensitivity analysis scores per solver.
+DEFAULT_LOSSES: dict[str, str] = dict(OBJECTIVE_LOSSES)  # standard: core; twospecies: core+necrotic
+# The Dice the objective scores (``Objective.dice``, ``dice_pair``; the
+# module docstring's Objective). soft (every fit set up since 2026-11-20):
+# (2 overlap + epsilon) / (model + reference + epsilon) on the volumes of
+# the thresholded masks, epsilon = SOFT_DICE_EPSILON_ML (0.5 mL, 500 voxels
+# at 1 mm). plain: the SA's
+# ``dice``, kept for the fit directories set up before (a spec.json without
+# the objective's "dice" entry), which resume and resolve with it.
+DICE_MODES: tuple[str, ...] = ("soft", "plain")
+DEFAULT_DICE = "soft"
 # The objective's scope (--objective, the module docstring's Objective
 # scope): full = the pre-op session and the later sessions of --sessions
 # under the treated forward run; preop = the pre-op session alone under
@@ -810,10 +901,8 @@ CONSTANT_KEYS: tuple[str, ...] = ("min_tissue_fraction", "gaussian_seed_floor", 
 
 # The fit's core threshold grid: the SA's without the values below the floor
 # (2026-09-27, see the module docstring's Objective); the edema grid is the SA's.
-CORE_THRESHOLD_FLOOR = 0.5
-THRESHOLD_GRID_CORE: tuple[float, ...] = tuple(t for t in SA_THRESHOLD_GRID_CORE if t >= CORE_THRESHOLD_FLOOR)  # 0.50..0.85
-if not THRESHOLD_GRID_CORE:
-    raise RuntimeError(f"CORE_THRESHOLD_FLOOR {CORE_THRESHOLD_FLOOR} leaves no value of the SA's core grid {SA_THRESHOLD_GRID_CORE}.")
+CORE_THRESHOLD_FLOOR = OBJECTIVE_CORE_THRESHOLD_FLOOR  # 0.5
+THRESHOLD_GRID_CORE: tuple[float, ...] = OBJECTIVE_GRID_CORE  # 0.50..0.85
 
 
 # The necrotic threshold grid (--loss core+necrotic): the edema and the SA's
@@ -863,6 +952,9 @@ SESSION_COLUMNS: list[str] = [
     "dice_whole_fixed",
     "dice_necrotic_fixed",
 ]
+# With the soft Dice (``Objective.session_columns``): the terms of J, after
+# the plain-Dice columns above.
+SOFT_SESSION_COLUMNS: list[str] = ["soft_dice_core_star", "soft_dice_whole_star", "soft_dice_necrotic_star"]
 TAIL_COLUMNS: list[str] = ["n_steps", "dt", "solve_wall_time_s", "wall_time_s", "first_on_worker", "tag"]
 INT_COLUMNS: frozenset[str] = frozenset({"eval_id", "restart", "generation", "member", "worker", "n_nan_sessions", "n_steps"})
 BOOL_COLUMNS: frozenset[str] = frozenset({"preop_time_clamped", "success", "first_on_worker"})
@@ -926,8 +1018,8 @@ def parse_session_weights(
     The objective's session weights from "ses-01=1,ses-02=1,..." (or a
     mapping): every named session must be one of the objective's sessions,
     an unnamed later one weighs 1, an unnamed pre-op session (preop_id)
-    weighs PREOP_WEIGHT_RATIO times the sum of the other sessions' weights
-    (1 when it is the only session), no weight is negative and at least
+    weighs PREOP_SESSION_WEIGHT (1 when it is the only session), no
+    weight is negative and at least
     one is positive. A spec's recorded weights name every session, so a
     resumed fit keeps its own.
     """
@@ -945,8 +1037,7 @@ def parse_session_weights(
         raise ValueError(f"--session-weights: session(s) {unknown} are not among the objective's {list(session_ids)}.")
     weights = {sid: float(given.get(sid, 1.0)) for sid in session_ids}
     if preop_id in weights and preop_id not in given:
-        later = [w for sid, w in weights.items() if sid != preop_id]
-        weights[preop_id] = PREOP_WEIGHT_RATIO * sum(later) if later else 1.0
+        weights[preop_id] = PREOP_SESSION_WEIGHT if len(weights) > 1 else 1.0
     if any(not np.isfinite(w) or w < 0 for w in weights.values()):
         raise ValueError(f"--session-weights must be finite and nonnegative, got {weights}.")
     if not any(w > 0 for w in weights.values()):
@@ -1026,6 +1117,10 @@ class ResolutionSchedule:
             if start <= fraction:
                 factor = value
         return factor
+
+    def in_last_stage(self, generation: int, n_generations: int) -> bool:
+        """Whether the generation runs under the schedule's last entry."""
+        return self.entries[-1][0] <= (int(generation) - 1) / float(n_generations)
 
     def record(self) -> dict[str, Any]:
         return {
@@ -1530,20 +1625,45 @@ class Objective:
         session_ids: The sessions of the sums, in simulation order.
         weights: Their weights.
         scope: "full" or "preop" (OBJECTIVE_SCOPES, --objective).
+        dice: The Dice J averages, "soft" or "plain" (DICE_MODES).
+        epsilon_ml: The soft Dice's epsilon in mL.
     """
 
     mode: str
     session_ids: tuple[str, ...]
     weights: dict[str, float]
     scope: str = DEFAULT_OBJECTIVE_SCOPE
+    dice: str = DEFAULT_DICE
+    epsilon_ml: float = SOFT_DICE_EPSILON_ML
 
     def __post_init__(self) -> None:
         if self.mode not in LOSS_MODES:
             raise ValueError(f"the loss must be one of {LOSS_MODES}, got {self.mode!r}.")
         if self.scope not in OBJECTIVE_SCOPES:
             raise ValueError(f"the objective scope must be one of {OBJECTIVE_SCOPES}, got {self.scope!r}.")
+        if self.dice not in DICE_MODES:
+            raise ValueError(f"the objective's Dice must be one of {DICE_MODES}, got {self.dice!r}.")
+        if not np.isfinite(self.epsilon_ml) or self.epsilon_ml <= 0:
+            raise ValueError(f"the soft Dice's epsilon must be positive, got {self.epsilon_ml!r} mL.")
         if not self.session_ids:
             raise ValueError("the objective needs at least one session.")
+
+    @property
+    def session_columns(self) -> list[str]:
+        """The per-session columns of an evaluation record: SESSION_COLUMNS,
+        with the soft Dice followed by SOFT_SESSION_COLUMNS."""
+        return [*SESSION_COLUMNS, *SOFT_SESSION_COLUMNS] if self.dice == "soft" else list(SESSION_COLUMNS)
+
+    def epsilon_voxels(self, zooms: Sequence[float]) -> float:
+        """The soft Dice's epsilon in voxels of the given size in mm (0.5 mL
+        is 500 voxels at 1 mm)."""
+        return soft_dice_epsilon_voxels(zooms, self.epsilon_ml)
+
+    def describe_dice(self, zooms: Sequence[float]) -> str:
+        """The objective's Dice in a few words, for the log."""
+        if self.dice == "soft":
+            return f"soft Dice, epsilon {self.epsilon_ml:g} mL = {self.epsilon_voxels(zooms):g} voxels"
+        return "plain Dice"
 
     def weighted_means(self, dice_by_session: Mapping[str, NDArray]) -> NDArray:
         """
@@ -1552,14 +1672,9 @@ class Objective:
         session with a NaN Dice dropped from that value's mean with its
         weight; NaN where no session has a finite Dice.
         """
-        stack = np.asarray([np.asarray(dice_by_session[sid], dtype=np.float64) for sid in self.session_ids])
-        weights = np.asarray([self.weights[sid] for sid in self.session_ids], dtype=np.float64)
-        weights = weights.reshape((-1,) + (1,) * (stack.ndim - 1))
-        finite = np.isfinite(stack)
-        numerator = np.where(finite, stack * weights, 0.0).sum(axis=0)
-        denominator = (finite * weights).sum(axis=0)
-        with np.errstate(invalid="ignore", divide="ignore"):
-            return np.where(denominator > 0, numerator / np.where(denominator > 0, denominator, 1.0), np.nan)
+        return weighted_session_mean(
+            [dice_by_session[sid] for sid in self.session_ids], [self.weights[sid] for sid in self.session_ids]
+        )
 
     def profile(
         self,
@@ -1568,7 +1683,8 @@ class Objective:
         dice_necrotic: Mapping[str, NDArray] | None = None,
     ) -> ProfiledObjective:
         """
-        The profiled thresholds and J of one evaluation.
+        The profiled thresholds and J of one evaluation, from the Dice
+        the objective scores (``dice``: the soft or the plain one).
 
         Args:
             dice_core: Per session (at least the objective's) the Dice of
@@ -1603,11 +1719,7 @@ class Objective:
                 raise ValueError(f"unexpected Dice grid shapes {mean_core.shape} / {mean_necrotic.shape}.")
             # The equal-weight mean of the two regions' means per pair, a
             # region with a NaN mean left out of that pair.
-            necrotic_grid = np.broadcast_to(mean_necrotic[None, :], mean_core.shape)
-            finite_core, finite_necrotic = np.isfinite(mean_core), np.isfinite(necrotic_grid)
-            numerator = np.where(finite_core, mean_core, 0.0) + np.where(finite_necrotic, necrotic_grid, 0.0)
-            denominator = finite_core.astype(np.float64) + finite_necrotic.astype(np.float64)
-            value = np.where(denominator > 0, numerator / np.maximum(denominator, 1.0), np.nan)
+            value = region_mean(mean_core, mean_necrotic)
             flat = _first_nanargmax(value.ravel())
             if flat is not None:
                 core_index, necrotic_index = divmod(flat, value.shape[1])
@@ -1648,6 +1760,21 @@ class Objective:
             "mode": self.mode,
             "scope": self.scope,
             "loss": "1 - J",
+            "dice": (
+                {
+                    "mode": "soft",
+                    "formula": (
+                        "(2 overlap + epsilon) / (model + reference + epsilon): the volumes of the thresholded model "
+                        "mask, of the reference mask and of their overlap; 1 when both masks are empty"
+                    ),
+                    "epsilon_ml": float(self.epsilon_ml),
+                }
+                if self.dice == "soft"
+                else {
+                    "mode": "plain",
+                    "formula": "2 overlap / (model + reference): 0 when one mask is empty, NaN when both are",
+                }
+            ),
             "sessions": list(self.session_ids),
             "weights": dict(self.weights),
             "grid_core": list(THRESHOLD_GRID_CORE),
@@ -1661,13 +1788,15 @@ class Objective:
                 "core+necrotic only; a session with an empty necrotic reference is dropped from the necrotic mean"
             ),
             "rule": (
+                "dice_core, dice_whole and dice_necrotic below are the Dice of the entry \"dice\". "
                 "core: J = max over the core grid of the weighted mean over the objective sessions of dice_core; the edema "
                 "threshold is profiled for reporting over the grid values below the profiled core threshold. core+whole: "
                 "J = max over the pairs (edema < core) of the mean of the two regions' weighted means. core+necrotic: "
                 "J = max over the pairs (core, necrotic) of the equal-weight mean of the core mean (pre-op: thresholded P "
                 "or thresholded N against labels 1 + 3; later: thresholded P against label 3) and the necrotic mean "
                 "(thresholded N against label 1), the edema threshold profiled for reporting as in core. A session whose "
-                "Dice is NaN at a threshold (model and reference both empty, or no necrotic reference) is dropped from that "
+                "Dice is NaN at a threshold (plain Dice: model and reference both empty; either Dice: no necrotic "
+                "reference) is dropped from that "
                 "threshold's mean with its weight; a region with a NaN mean at every threshold is left out of core+whole "
                 "and core+necrotic; ties go to the first grid value; a failed solve or an undefined objective gets loss 1"
             ),
@@ -2051,6 +2180,8 @@ def build_problem(
     solver_mode: str = DEFAULT_SOLVER_MODE,
     objective_scope: str = DEFAULT_OBJECTIVE_SCOPE,
     n_seeds: int = DEFAULT_N_SEEDS,
+    dice: str = DEFAULT_DICE,
+    soft_dice_epsilon_ml: float = SOFT_DICE_EPSILON_ML,
 ) -> FitProblem:
     """
     Assemble the fit problem: the solver (SOLVER_MODES), the base config,
@@ -2059,7 +2190,8 @@ def build_problem(
     patient's sessions and files
     (``read_session_labels``, ``split_sessions``, ``select_sessions``,
     ``patient_files``), the objective (the pre-op session alone with the
-    scope "preop"), the timeline (the base config's
+    scope "preop"; the soft Dice unless a fit directory's plain one is
+    given, DICE_MODES), the timeline (the base config's
     protocol doses unless a Protocol is given), the seed map and the fixed
     step counts (the formula unless given). No solve, no JAX operation.
     """
@@ -2087,7 +2219,7 @@ def build_problem(
     else:
         objective_ids = tuple(s.id for s in selected if s.id in set(requested))
     weights = parse_session_weights(session_weights, objective_ids, preop_id)
-    objective = Objective(loss, objective_ids, weights, objective_scope)
+    objective = Objective(loss, objective_ids, weights, objective_scope, dice, float(soft_dice_epsilon_ml))
     doses = protocol if protocol is not None else protocol_from_config(base)
     timeline = build_timeline(data.sessions, doses)
     horizon_offset = 0 if objective_scope == "preop" else timeline.horizon_offset
@@ -2142,10 +2274,12 @@ def problem_from_fit_dir(fit_dir: Path, spec: Mapping[str, Any]) -> FitProblem:
     Rebuild the problem of a fit directory from its spec.json and its
     copies (search_space.json; base_config.json as the base config: the
     evaluation overwrites every entry it sets), the protocol doses from
-    the spec, the step counts from the spec; the rebuilt timeline must
-    equal the spec's.
+    the spec, the step counts from the spec, the objective's Dice from the
+    spec (a spec written before 2026-11-20 has no "dice" entry and scored
+    the plain Dice); the rebuilt timeline must equal the spec's.
     """
     parametrisation = spec["parametrisation"]
+    dice_record = spec["objective"].get("dice") or {"mode": "plain"}
     problem = build_problem(
         fit_dir / "base_config.json",
         fit_dir / "search_space.json",
@@ -2163,6 +2297,8 @@ def problem_from_fit_dir(fit_dir: Path, spec: Mapping[str, Any]) -> FitProblem:
         spec.get("solver", {}).get("mode", DEFAULT_SOLVER_MODE),
         spec["objective"].get("scope", DEFAULT_OBJECTIVE_SCOPE),
         int(parametrisation.get("n_seeds", DEFAULT_N_SEEDS)),  # specs before 2026-11-04 have one seed
+        str(dice_record["mode"]),
+        float(dice_record.get("epsilon_ml", SOFT_DICE_EPSILON_ML)),
     )
     rebuilt = problem.timeline.record()
     for key in ("snapshot_offsets", "chemo_offsets", "chemo_doses", "resection", "rt_fractions"):
@@ -2192,15 +2328,21 @@ def problem_from_fit_dir(fit_dir: Path, spec: Mapping[str, Any]) -> FitProblem:
 # --- evaluation records ---
 
 
-def evaluation_columns(names: Sequence[str], prefixes: Sequence[str], n_seeds: int = DEFAULT_N_SEEDS) -> list[str]:
-    """The evaluations.csv columns (the module docstring)."""
+def evaluation_columns(
+    names: Sequence[str],
+    prefixes: Sequence[str],
+    n_seeds: int = DEFAULT_N_SEEDS,
+    session_columns: Sequence[str] = SESSION_COLUMNS,
+) -> list[str]:
+    """The evaluations.csv columns (the module docstring); session_columns
+    are the objective's (``Objective.session_columns``)."""
     return [
         *BOOKKEEPING_COLUMNS,
         *(f"u_{name}" for name in names),
         *names,
         *derived_columns(n_seeds),
         *OUTCOME_COLUMNS,
-        *(f"{prefix}{name}" for prefix in prefixes for name in SESSION_COLUMNS),
+        *(f"{prefix}{name}" for prefix in prefixes for name in session_columns),
         *TAIL_COLUMNS,
     ]
 
@@ -2245,56 +2387,26 @@ def empty_record(problem: FitProblem, u: NDArray | Sequence[float]) -> dict[str,
         n_nan_sessions=None,
     )
     for prefix in problem.prefixes:
-        record.update({f"{prefix}{name}": float("nan") for name in SESSION_COLUMNS})
+        record.update({f"{prefix}{name}": float("nan") for name in problem.objective.session_columns})
     record.update(n_steps=None, dt=None, solve_wall_time_s=None)
     return record
 
 
-@dataclass(frozen=True)
-class FitReference(Reference):
-    """
-    The SA's ``Reference`` with the fit's third region.
-
-    Attributes:
-        necrotic: The necrotic reference: label LABEL_NECROTIC after the
-            cavity correction (the relabelled voxels are cavity, hence
-            not valid), restricted to valid; scored by --loss
-            core+necrotic only.
-    """
-
-    necrotic: NDArray | None = None
-
-
 def fit_session_references(
     segmentations: Sequence[NDArray], sessions: Sequence[Mapping[str, Any]], resection_cavity: NDArray
-) -> list[FitReference]:
+) -> list[Reference]:
     """
-    The fit's reference masks (FIT_LABEL_CONVENTIONS): ``session_references``
-    of the sessions' raw label volumes with every later session's cavity
+    The fit's reference masks (FIT_LABEL_CONVENTIONS), the SA's
+    ``objective_session_references``: ``session_references`` of the
+    sessions' raw label volumes with every later session's cavity
     expanded by the resection cavity (the post-op session's label-4
     voxels), i.e. valid = the SA's valid without the resection cavity, and
-    core and whole restricted to it, plus the necrotic reference
-    (``FitReference``). The necrotic correction is the SA's:
-    the union of earlier cavities it uses holds the post-op cavity already.
+    the core, the whole and the necrotic reference (label LABEL_NECROTIC
+    after the cavity correction; scored by --loss core+necrotic only)
+    restricted to it. The necrotic correction is the SA's: the union of
+    earlier cavities it uses holds the post-op cavity already.
     """
-    cavity = np.asarray(resection_cavity, dtype=bool)
-    out: list[FitReference] = []
-    for reference, segmentation, session in zip(session_references(segmentations, sessions), segmentations, sessions, strict=True):
-        valid = reference.valid
-        core, whole, n_cavity = reference.core, reference.whole, reference.n_cavity
-        if session["label"] != LABEL_PREOP:
-            if cavity.shape != valid.shape:
-                raise ValueError(f"resection cavity shape {cavity.shape} differs from {session['id']}'s {valid.shape}.")
-            valid = valid & ~cavity
-            core, whole, n_cavity = core & valid, whole & valid, int((~valid).sum())
-        out.append(
-            FitReference(
-                session=reference.session, core=core, whole=whole, valid=valid, n_cavity=n_cavity,
-                n_relabelled=reference.n_relabelled,
-                necrotic=(np.asarray(segmentation) == LABEL_NECROTIC) & valid,
-            )
-        )
-    return out
+    return objective_session_references(segmentations, sessions, resection_cavity)
 
 
 def session_frames(
@@ -2331,22 +2443,6 @@ def session_frames(
     return out
 
 
-def model_core_mask(
-    core_field: NDArray, necrotic_field: NDArray | None, preop: bool, core_threshold: float, necrotic_threshold: float
-) -> NDArray:
-    """
-    The model core at a threshold pair (before the valid mask): the core
-    density at or above core_threshold, joined in the pre-op session with
-    the necrotic density at or above necrotic_threshold when the necrotic
-    region is scored (core+necrotic: the thresholded P or the thresholded
-    N against the pre-op labels 1 and 3).
-    """
-    mask = np.asarray(core_field) >= float(core_threshold)
-    if necrotic_field is not None and preop:
-        mask = mask | (np.asarray(necrotic_field) >= float(necrotic_threshold))
-    return mask
-
-
 def log_vol_ratio(n_model: int, n_reference: int, zooms: Sequence[float]) -> float:
     """The SA's log_vol_ratio (``threshold_qois``): log10 of the model
     volume over the reference volume, each plus one voxel; NaN for an
@@ -2366,18 +2462,25 @@ def objective_metrics(
     """
     The objective and the per-session metrics of the session fields (the
     module docstring's Objective): per session the densities of the
-    regions (``region_densities``), the Dice of the regions over the
+    regions (``region_densities``), the plain and the soft Dice of the
+    regions (``dice_pair``) over the
     grids on the crop box of the whole density (with core+necrotic the
     core Dice over the core x necrotic grid, ``model_core_mask``, and the
     necrotic Dice over the necrotic grid, all NaN for a session without a
-    necrotic reference), the profiled thresholds, J, loss, and per
-    session the Dice at them, log_vol_ratio_core at them and the Dice at
-    the fixed thresholds.
+    necrotic reference), the thresholds, J and loss profiled on the Dice
+    the objective scores (``Objective.dice``), and per session the plain
+    Dice at them, with the soft Dice the soft Dice at them as well,
+    log_vol_ratio_core at them and the plain Dice at the fixed thresholds.
     """
     necrotic_scored = problem.objective.mode == "core+necrotic"
+    soft_scored = problem.objective.dice == "soft"
+    epsilon = problem.objective.epsilon_voxels(zooms)
     dice_core: dict[str, NDArray] = {}
     dice_whole: dict[str, NDArray] = {}
     dice_necrotic: dict[str, NDArray] = {}
+    soft_core: dict[str, NDArray] = {}
+    soft_whole: dict[str, NDArray] = {}
+    soft_necrotic: dict[str, NDArray] = {}
     cropped: dict[str, tuple[NDArray, NDArray | None, Reference]] = {}
     for session in problem.sessions:
         reference = references[session.id]
@@ -2388,7 +2491,9 @@ def objective_metrics(
         whole_field = densities["whole"][box]
         valid = reference.valid[box]
         local = Reference(reference.session, reference.core[box], reference.whole[box], valid, reference.n_cavity, reference.n_relabelled)
-        dice_whole[session.id] = np.array([dice((whole_field >= t) & valid, local.whole) for t in THRESHOLD_GRID_EDEMA])
+        # Every score array ends with the axis (plain, soft) of ``dice_pair``.
+        scores = np.array([dice_pair((whole_field >= t) & valid, local.whole, epsilon) for t in THRESHOLD_GRID_EDEMA])
+        dice_whole[session.id], soft_whole[session.id] = scores[..., 0], scores[..., 1]
         necrotic_field: NDArray | None = None
         if necrotic_scored:
             necrotic_field = densities["necrotic"][box]
@@ -2396,21 +2501,31 @@ def objective_metrics(
             if necrotic_reference is None:
                 raise ValueError(f"{session.id}: core+necrotic needs the necrotic reference (``fit_session_references``).")
             necrotic_reference = necrotic_reference[box]
-            dice_core[session.id] = np.array(
+            scores = np.array(
                 [
-                    [dice(model_core_mask(field, necrotic_field, preop, tc, tn) & valid, local.core) for tn in THRESHOLD_GRID_NECROTIC]
+                    [
+                        dice_pair(model_core_mask(field, necrotic_field, preop, tc, tn) & valid, local.core, epsilon)
+                        for tn in THRESHOLD_GRID_NECROTIC
+                    ]
                     for tc in THRESHOLD_GRID_CORE
                 ]
             )
             if necrotic_reference.any():
-                dice_necrotic[session.id] = np.array([dice((necrotic_field >= t) & valid, necrotic_reference) for t in THRESHOLD_GRID_NECROTIC])
+                necrotic_scores = np.array(
+                    [dice_pair((necrotic_field >= t) & valid, necrotic_reference, epsilon) for t in THRESHOLD_GRID_NECROTIC]
+                )
             else:
-                # No necrotic label in the session: dropped from the necrotic mean.
-                dice_necrotic[session.id] = np.full(len(THRESHOLD_GRID_NECROTIC), np.nan)
+                # No necrotic label in the session: dropped from the necrotic mean, with either Dice.
+                necrotic_scores = np.full((len(THRESHOLD_GRID_NECROTIC), 2), np.nan)
+            dice_necrotic[session.id], soft_necrotic[session.id] = necrotic_scores[..., 0], necrotic_scores[..., 1]
         else:
-            dice_core[session.id] = np.array([dice((field >= t) & valid, local.core) for t in THRESHOLD_GRID_CORE])
+            scores = np.array([dice_pair((field >= t) & valid, local.core, epsilon) for t in THRESHOLD_GRID_CORE])
+        dice_core[session.id], soft_core[session.id] = scores[..., 0], scores[..., 1]
         cropped[session.id] = (field, necrotic_field, local)
-    profiled = problem.objective.profile(dice_core, dice_whole, dice_necrotic if necrotic_scored else None)
+    if soft_scored:
+        profiled = problem.objective.profile(soft_core, soft_whole, soft_necrotic if necrotic_scored else None)
+    else:
+        profiled = problem.objective.profile(dice_core, dice_whole, dice_necrotic if necrotic_scored else None)
     record: dict[str, Any] = {
         "success": True,
         "error": profiled.error,
@@ -2440,6 +2555,17 @@ def objective_metrics(
             record[f"{prefix}dice_necrotic_fixed"] = nan
         record[f"{prefix}dice_whole_star"] = float(whole[profiled.edema_index]) if profiled.edema_index is not None else nan
         record[f"{prefix}dice_whole_fixed"] = float(whole[FIXED_EDEMA_INDEX])
+        if soft_scored:
+            star_core = (profiled.core_index, profiled.necrotic_index) if necrotic_scored else profiled.core_index
+            record[f"{prefix}soft_dice_core_star"] = float(soft_core[session.id][star_core]) if profiled.core_index is not None else nan
+            record[f"{prefix}soft_dice_whole_star"] = (
+                float(soft_whole[session.id][profiled.edema_index]) if profiled.edema_index is not None else nan
+            )
+            record[f"{prefix}soft_dice_necrotic_star"] = (
+                float(soft_necrotic[session.id][profiled.necrotic_index])
+                if necrotic_scored and profiled.necrotic_index is not None
+                else nan
+            )
         if profiled.core_index is not None:
             preop = session.label == LABEL_PREOP
             model = model_core_mask(field, necrotic_field, preop, profiled.core_threshold, profiled.necrotic_threshold) & local.valid
@@ -2976,7 +3102,6 @@ class CMAES:
         self.generation = 0
         self.rng = rng
         self.repair = repair
-        self._d: NDArray | None = None
         self._sqrt_c: NDArray | None = None
         self._inv_sqrt_c: NDArray | None = None
 
@@ -2986,17 +3111,14 @@ class CMAES:
         self.C = 0.5 * (self.C + self.C.T)
         eigenvalues, basis = np.linalg.eigh(self.C)
         d = np.sqrt(np.maximum(eigenvalues, EIGENVALUE_FLOOR))
-        self._d = d
         self._sqrt_c = (basis * d) @ basis.T
         self._inv_sqrt_c = (basis / d) @ basis.T
 
     @property
-    def max_std(self) -> float:
-        """sigma max(d), the largest standard deviation of the distribution."""
-        if self._d is None:
-            self._decompose()
-        assert self._d is not None
-        return float(self.sigma * self._d.max())
+    def spread(self) -> NDArray:
+        """sigma sqrt(C_ii) per coordinate: the standard deviation of the
+        distribution along every factor, in unit-cube coordinates."""
+        return self.sigma * np.sqrt(np.clip(np.diag(self.C), 0.0, None))
 
     def ask(self) -> NDArray:
         """The members of the next generation, (popsize, N), each
@@ -3419,6 +3541,77 @@ def format_starts(starts: Sequence[Start], problem: FitProblem) -> str:
 
 
 @dataclass(frozen=True)
+class StopRule:
+    """
+    The automatic stop of a restart (the module docstring's CMA-ES
+    section). After a generation the restart ends when BOTH hold:
+      no progress   the best loss so far fell by less than
+                    ``loss_improvement`` over the last ``window``
+                    generations;
+      contracted    max_i sigma sqrt(C_ii) < ``spread``: every factor is
+                    pinned to within that fraction of its range (unit-cube
+                    coordinates).
+
+    Attributes:
+        window: The generations of the no-progress test (0 = no automatic
+            stop).
+        loss_improvement: The fall of the best loss over the window below
+            which there is no progress.
+        spread: The threshold on the largest per-coordinate standard
+            deviation.
+    """
+
+    window: int
+    loss_improvement: float
+    spread: float
+
+    @classmethod
+    def from_args(cls, args: argparse.Namespace) -> StopRule:
+        rule = cls(int(args.stop_window), float(args.stop_loss_improvement), float(args.stop_spread))
+        if rule.window < 0:
+            raise ValueError(f"--stop-window must be at least 0, got {rule.window}.")
+        if rule.enabled and not (rule.loss_improvement > 0 and rule.spread > 0):
+            raise ValueError(
+                f"--stop-loss-improvement and --stop-spread must be positive (at 0 the rule never holds), "
+                f"got {rule.loss_improvement!r} and {rule.spread!r}; --stop-window 0 switches the rule off."
+            )
+        return rule
+
+    @property
+    def enabled(self) -> bool:
+        return self.window > 0
+
+    def no_progress(self, history: Sequence[float]) -> bool:
+        """
+        Args:
+            history: The best loss so far after every generation of the
+                current resolution stage, preceded by the stage's first
+                evaluation (the start, or the re-evaluated incumbent). It
+                never rises, so the fall over the window is its first
+                minus its last value there.
+        """
+        return len(history) > self.window and history[-1 - self.window] - history[-1] < self.loss_improvement
+
+    def contracted(self, spread: NDArray) -> bool:
+        """spread: ``CMAES.spread``, sigma sqrt(C_ii) per coordinate."""
+        return float(np.max(spread)) < self.spread
+
+    def record(self) -> dict[str, Any] | None:
+        """The spec.json record; None when the rule is off."""
+        if not self.enabled:
+            return None
+        return {"window": self.window, "loss_improvement": self.loss_improvement, "spread": self.spread}
+
+    def describe(self) -> str:
+        if not self.enabled:
+            return "no automatic stop"
+        return (
+            f"stop when the best loss so far fell by less than {self.loss_improvement:g} over {self.window} generations "
+            f"and max sigma sqrt(C_ii) < {self.spread:g}"
+        )
+
+
+@dataclass(frozen=True)
 class FitSettings:
     """
     The CMA-ES settings of a fit.
@@ -3426,8 +3619,8 @@ class FitSettings:
     Attributes:
         popsize: lambda.
         sigma0s: The initial step size per start.
-        generations: The generations per start.
-        min_sigma: The termination threshold on sigma max(d) (0 = off).
+        generations: The maximum number of generations per start.
+        stop: The automatic stop of a restart.
         seed: The base seed (restart k draws from default_rng([seed, k])).
         schedule: The resolution schedule.
     """
@@ -3435,7 +3628,7 @@ class FitSettings:
     popsize: int
     sigma0s: tuple[float, ...]
     generations: tuple[int, ...]
-    min_sigma: float
+    stop: StopRule
     seed: int
     schedule: ResolutionSchedule
 
@@ -3445,7 +3638,7 @@ class FitSettings:
             popsize=resolve_popsize(args.popsize, n_workers, dimension),
             sigma0s=tuple(parse_float_list(args.sigma0, "--sigma0", n_starts)),
             generations=tuple(parse_int_list(args.generations, "--generations", n_starts)),
-            min_sigma=float(args.min_sigma),
+            stop=StopRule.from_args(args),
             seed=int(args.seed),
             schedule=ResolutionSchedule.parse(args.resolution_schedule),
         )
@@ -3456,7 +3649,14 @@ class FitSettings:
             "mu": self.popsize // 2,
             "sigma0": list(self.sigma0s),
             "generations": list(self.generations),
-            "min_sigma": self.min_sigma,
+            "stop": self.stop.record(),
+            "stop_rule": (
+                "generations is the maximum per restart. After every generation of the resolution schedule's last stage a "
+                "restart ends (termination converged) when both hold: the best loss so far of that stage (the start "
+                "evaluation, or the incumbent re-evaluated at the stage's switch, included) fell by less than "
+                "stop.loss_improvement over the last stop.window generations, and max_i sigma sqrt(C_ii) < stop.spread in "
+                "unit-cube coordinates. stop null: no automatic stop, every restart runs its generations."
+            ),
             "seed": self.seed,
             "rng": "numpy default_rng([seed, restart]) (PCG64)",
             "resolution_schedule": self.schedule.record(),
@@ -3471,11 +3671,14 @@ class FitSettings:
         """Refuse a resume whose settings differ from the fit's spec.json."""
         mine = self.record()
         differences = [
-            key for key in ("popsize", "sigma0", "generations", "min_sigma", "seed", "resolution_schedule")
+            key for key in ("popsize", "sigma0", "generations", "stop", "seed", "resolution_schedule")
             if json.dumps(mine[key], sort_keys=True) != json.dumps(record.get(key), sort_keys=True)
         ]
         if differences:
-            raise ValueError(f"--resume: the setting(s) {differences} differ from the fit's spec.json; give the fit's values.")
+            raise ValueError(
+                f"--resume: the setting(s) {differences} differ from the fit's spec.json; give the fit's values "
+                "(a spec.json without a stop record is a fit without the automatic stop: --stop-window 0)."
+            )
 
 
 @dataclass(frozen=True)
@@ -3503,13 +3706,15 @@ def save_state(
     path: Path,
     optimizer: CMAES,
     incumbent: Incumbent | None,
+    history: Sequence[float],
     next_eval_id: int,
     resolution_factor: float,
     complete: bool,
     wall_time_s: float,
     termination: str,
 ) -> None:
-    """The resume checkpoint of a restart (state.npz)."""
+    """The resume checkpoint of a restart (state.npz); history is the
+    input of ``StopRule.no_progress``."""
     state = optimizer.state()
     _savez_atomic(
         path,
@@ -3524,6 +3729,7 @@ def save_state(
         incumbent_loss=np.float64(np.nan if incumbent is None else incumbent.loss),
         incumbent_eval_id=np.int64(-1 if incumbent is None else incumbent.eval_id),
         incumbent_generation=np.int64(-1 if incumbent is None else incumbent.generation),
+        incumbent_history=np.asarray(history, dtype=np.float64),
         next_eval_id=np.int64(next_eval_id),
         resolution_factor=np.float64(resolution_factor),
         complete=np.bool_(complete),
@@ -3533,9 +3739,13 @@ def save_state(
 
 
 def load_state(path: Path) -> dict[str, Any]:
-    """The checkpoint of ``save_state`` as plain values."""
+    """The checkpoint of ``save_state`` as plain values. A checkpoint
+    without incumbent_history (written before the stop rule) gets the
+    incumbent's loss alone: the no-progress window then begins at the
+    resumed generation."""
     with np.load(path) as archive:
         state = {key: archive[key] for key in archive.files}
+    history = state["incumbent_history"] if "incumbent_history" in state else [state["incumbent_loss"]]
     out: dict[str, Any] = {
         "mean": np.asarray(state["mean"], dtype=np.float64),
         "sigma": float(state["sigma"]),
@@ -3548,6 +3758,7 @@ def load_state(path: Path) -> dict[str, Any]:
         "incumbent_loss": float(state["incumbent_loss"]),
         "incumbent_eval_id": int(state["incumbent_eval_id"]),
         "incumbent_generation": int(state["incumbent_generation"]),
+        "incumbent_history": [float(value) for value in history],
         "next_eval_id": int(state["next_eval_id"]),
         "resolution_factor": float(state["resolution_factor"]),
         "complete": bool(state["complete"]),
@@ -3604,7 +3815,8 @@ def best_summary(record: Mapping[str, Any], problem: FitProblem) -> dict[str, An
         "physical": {name: row.get(name) for name in names},
         "derived": {column: row.get(column) for column in derived_columns(problem.space.n_seeds)},
         "per_session": {
-            session.id: {name: row.get(f"{session.prefix}{name}") for name in SESSION_COLUMNS} for session in problem.sessions
+            session.id: {name: row.get(f"{session.prefix}{name}") for name in problem.objective.session_columns}
+            for session in problem.sessions
         },
         "n_steps": row.get("n_steps"),
         "dt": row.get("dt"),
@@ -3710,7 +3922,8 @@ def run_restart(
     One restart (the module docstring's CMA-ES section): the start
     evaluated as generation 0, then the generations with the resolution
     schedule, the incumbent, the trace and the checkpoint after every
-    generation; resumed from state.npz when it exists.
+    generation, until the stop rule holds or the maximum number of
+    generations is reached; resumed from state.npz when it exists.
 
     Returns:
         The restart's summary.json entry.
@@ -3719,12 +3932,14 @@ def run_restart(
     state_path = restart_dir / STATE_FILE
     csv_path = restart_dir / EVALUATIONS_FILE
     trace_path = restart_dir / TRACE_FILE
-    columns = evaluation_columns(problem.space.names, problem.prefixes, problem.space.n_seeds)
+    columns = evaluation_columns(problem.space.names, problem.prefixes, problem.space.n_seeds, problem.objective.session_columns)
     sigma0 = settings.sigma0s[k]
     n_generations = settings.generations[k]
     schedule = settings.schedule
+    stop = settings.stop
     repair = problem.space.order_seeds if problem.space.n_seeds > 1 else None  # the seed order (the module docstring)
     incumbent: Incumbent | None = None
+    history: list[float] = []  # the incumbent's loss per generation of the current resolution stage (``StopRule.no_progress``)
     trace: list[dict[str, Any]] = []
     elapsed_before = 0.0
     if state_path.is_file():
@@ -3736,6 +3951,7 @@ def run_restart(
         if state["incumbent_eval_id"] >= 0:
             row = next(r for r in rows if r["eval_id"] == state["incumbent_eval_id"])
             incumbent = Incumbent(state["incumbent_unit"], state["incumbent_loss"], state["incumbent_eval_id"], state["incumbent_generation"], row)
+            history = state["incumbent_history"]
         next_eval_id = max((r["eval_id"] for r in rows), default=-1) + 1
         current_factor: float | None = state["resolution_factor"]
         trace = load_trace(trace_path, state["generation"])
@@ -3744,7 +3960,7 @@ def run_restart(
             print(f"restart {k}: complete ({state['termination']}), {len(rows)} evaluations; skipped", flush=True)
             return restart_summary(k, start, problem, settings, optimizer, incumbent, rows, state["wall_time_s"], state["termination"], current_factor)
         print(
-            f"restart {k}: resuming after generation {state['generation']} of {n_generations} "
+            f"restart {k}: resuming after generation {state['generation']} of at most {n_generations} "
             f"({len(rows)} evaluations kept, {dropped} of the interrupted generation dropped)",
             flush=True,
         )
@@ -3758,9 +3974,13 @@ def run_restart(
         optimizer = CMAES(start.unit, sigma0, settings.popsize, np.random.default_rng([settings.seed, k]), repair)
         next_eval_id = 0
         current_factor = None
-        print(f"restart {k}: start {start.label}, sigma0 {sigma0:g}, {n_generations} generations, popsize {settings.popsize}", flush=True)
+        print(
+            f"restart {k}: start {start.label}, sigma0 {sigma0:g}, at most {n_generations} generations ({stop.describe()}), "
+            f"popsize {settings.popsize}",
+            flush=True,
+        )
     started = time.perf_counter()
-    termination = "interrupted"
+    termination = TERMINATION_INTERRUPTED
     log = EvaluationLog(csv_path, columns)
     try:
         if incumbent is None:
@@ -3770,8 +3990,9 @@ def run_restart(
             next_eval_id += 1
             record = submit(pool, log, k, 0, [(eval_id, start.unit, factor, None)], {eval_id: MEMBER_NONE}, TAG_START)[0]
             incumbent = Incumbent(np.asarray(start.unit, dtype=np.float64), float(record["loss"]), eval_id, 0, record)
+            history = [incumbent.loss]
             print(f"restart {k} generation 0: start loss {incumbent.loss:.4f} at factor {factor:g}", flush=True)
-            save_state(state_path, optimizer, incumbent, next_eval_id, factor, False, elapsed_before + time.perf_counter() - started, termination)
+            save_state(state_path, optimizer, incumbent, history, next_eval_id, factor, False, elapsed_before + time.perf_counter() - started, termination)
         assert current_factor is not None
         for generation in range(optimizer.generation + 1, n_generations + 1):
             factor = schedule.factor_at(generation, n_generations)
@@ -3782,6 +4003,7 @@ def run_restart(
                 record = submit(pool, log, k, generation, [(eval_id, incumbent.unit, factor, None)], {eval_id: MEMBER_NONE}, TAG_REEVAL)[0]
                 previous_loss = incumbent.loss
                 incumbent = Incumbent(incumbent.unit, float(record["loss"]), eval_id, generation, record)
+                history = [incumbent.loss]  # bests are not compared across factors: the no-progress window begins again
                 current_factor = factor
                 print(
                     f"restart {k} generation {generation}: resolution factor {factor:g}, sigma reset to {sigma0:g}, "
@@ -3799,6 +4021,8 @@ def run_restart(
             best_member = int(np.argmin(losses))
             if losses[best_member] < incumbent.loss:
                 incumbent = Incumbent(members[best_member].copy(), float(losses[best_member]), int(records[best_member]["eval_id"]), generation, records[best_member])
+            history.append(incumbent.loss)
+            spread = optimizer.spread
             n_failed = int(sum(1 for r in records if not r["success"]))
             trace.append(
                 {
@@ -3816,24 +4040,29 @@ def run_restart(
             )
             save_trace(trace_path, trace)
             wall = elapsed_before + time.perf_counter() - started
-            save_state(state_path, optimizer, incumbent, next_eval_id, factor, False, wall, termination)
+            save_state(state_path, optimizer, incumbent, history, next_eval_id, factor, False, wall, termination)
             print(
                 f"restart {k} generation {generation}/{n_generations}: best {losses[best_member]:.4f}, mean {losses.mean():.4f}, "
                 f"incumbent {incumbent.loss:.4f} (eval {incumbent.eval_id}), sigma {optimizer.sigma:.4g}, "
-                f"sigma max(d) {optimizer.max_std:.4g}, factor {factor:g}, {n_failed} failed, "
+                f"max spread {spread.max():.4g}, factor {factor:g}, {n_failed} failed, "
                 f"{time.perf_counter() - gen_started:.0f} s",
                 flush=True,
             )
-            if settings.min_sigma > 0 and optimizer.max_std < settings.min_sigma:
-                termination = "min_sigma"
-                print(f"restart {k}: sigma max(d) {optimizer.max_std:.4g} < {settings.min_sigma:g}, stopped", flush=True)
+            if stop.enabled and schedule.in_last_stage(generation, n_generations) and stop.no_progress(history) and stop.contracted(spread):
+                termination = TERMINATION_CONVERGED
+                print(
+                    f"restart {k}: stopped after generation {generation}: the best loss so far fell by "
+                    f"{history[-1 - stop.window] - history[-1]:.2g} (< {stop.loss_improvement:g}) over the last {stop.window} "
+                    f"generations and max spread {spread.max():.4g} < {stop.spread:g}",
+                    flush=True,
+                )
                 break
         else:
-            termination = "generations"
+            termination = TERMINATION_GENERATIONS
     finally:
         log.close()
     wall = elapsed_before + time.perf_counter() - started
-    save_state(state_path, optimizer, incumbent, next_eval_id, current_factor, True, wall, termination)
+    save_state(state_path, optimizer, incumbent, history, next_eval_id, current_factor, True, wall, termination)
     rows = read_evaluations(csv_path)
     print(f"restart {k}: done ({termination}), best loss {incumbent.loss:.4f} (eval {incumbent.eval_id}), {len(rows)} evaluations, {wall / 60:.1f} min", flush=True)
     return restart_summary(k, start, problem, settings, optimizer, incumbent, rows, wall, termination, current_factor)
@@ -3856,7 +4085,7 @@ def restart_summary(
         "restart": k,
         "start": start.record(problem.space.names),
         "sigma0": settings.sigma0s[k],
-        "generations_requested": settings.generations[k],
+        "generations_max": settings.generations[k],
         "generations_done": optimizer.generation,
         "popsize": settings.popsize,
         "n_evaluations": len(rows),
@@ -3864,7 +4093,7 @@ def restart_summary(
         "wall_time_s": round(float(wall_time_s), 3),
         "termination": termination,
         "final_sigma": optimizer.sigma,
-        "final_max_std": optimizer.max_std,
+        "final_max_spread": float(optimizer.spread.max()),
         "final_resolution_factor": resolution_factor,
         "best": None if incumbent is None else best_summary(incumbent.record, problem),
     }
@@ -3875,7 +4104,10 @@ def dry_run(pool: WorkerPool, problem: FitProblem, starts: Sequence[Start], fit_
     and print the wall times."""
     directory = fit_dir / DRY_RUN_DIR
     directory.mkdir(parents=True, exist_ok=True)
-    log = EvaluationLog(directory / EVALUATIONS_FILE, evaluation_columns(problem.space.names, problem.prefixes, problem.space.n_seeds))
+    log = EvaluationLog(
+        directory / EVALUATIONS_FILE,
+        evaluation_columns(problem.space.names, problem.prefixes, problem.space.n_seeds, problem.objective.session_columns),
+    )
     try:
         jobs = [(start.index, start.unit, FULL_RESOLUTION, None) for start in starts]
         started = time.perf_counter()
@@ -4036,7 +4268,11 @@ def prepare_fit(args: argparse.Namespace, fit_dir: Path, gpus: Sequence[str | No
         starts = load_starts(fit_dir / STARTS_FILE, problem)
         settings = FitSettings.from_args(args, n_workers, len(starts), problem.space.dimension)
         settings.check_against(spec["cmaes"])
-        print(f"resuming {fit_dir}: {len(starts)} start(s), popsize {settings.popsize}, {problem.space.n_seeds} seed(s)", flush=True)
+        print(
+            f"resuming {fit_dir}: {len(starts)} start(s), popsize {settings.popsize}, {problem.space.n_seeds} seed(s), "
+            f"{problem.objective.describe_dice(problem.voxel_size_mm)}",
+            flush=True,
+        )
         return problem, settings, starts
     if fit_dir.exists():
         raise FileExistsError(f"{fit_dir} exists; a fit directory is never overwritten (continue it with --resume).")
@@ -4067,7 +4303,8 @@ def prepare_fit(args: argparse.Namespace, fit_dir: Path, gpus: Sequence[str | No
     else:
         print(format_timeline(problem.timeline), flush=True)
     print(
-        f"objective: loss {problem.objective.mode} (scope {problem.objective.scope}) over {list(problem.objective.session_ids)} "
+        f"objective: loss {problem.objective.mode} (scope {problem.objective.scope}, "
+        f"{problem.objective.describe_dice(problem.voxel_size_mm)}) over {list(problem.objective.session_ids)} "
         f"with weights {problem.objective.weights}; simulated sessions {[s.id for s in problem.sessions]}",
         flush=True,
     )
@@ -4214,7 +4451,7 @@ def _add_problem_args(parser: argparse.ArgumentParser) -> None:
             f"(default {DEFAULT_SESSIONS}); with --objective preop they only assemble the patient data, the pre-op session alone is scored"
         ),
     )
-    parser.add_argument("--session-weights", default="", help="weights 'ses-01=1,ses-02=1,...' (default 1 per later session, the pre-op one PREOP_WEIGHT_RATIO times their sum)")
+    parser.add_argument("--session-weights", default="", help="weights 'ses-01=1,ses-02=1,...' (default 1 per later session, PREOP_SESSION_WEIGHT = 2 for the pre-op one)")
     parser.add_argument(
         "--loss", choices=LOSS_MODES, default=None,
         help="the profiled objective (default per --solver: " + ", ".join(f"{m} {l}" for m, l in DEFAULT_LOSSES.items()) + ")",
@@ -4257,8 +4494,25 @@ def _add_fit_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--jobs-per-gpu", type=int, default=DEFAULT_JOBS_PER_GPU, help=f"workers per device (default {DEFAULT_JOBS_PER_GPU})")
     parser.add_argument("--popsize", default=DEFAULT_POPSIZE, help=f"'auto' = {POPSIZE_PER_WORKER} x workers, 'gift' = 4 + floor(3 ln N), or an integer (default {DEFAULT_POPSIZE})")
     parser.add_argument("--sigma0", default=DEFAULT_SIGMA0, help=f"initial step size, one value or one per start (default {DEFAULT_SIGMA0})")
-    parser.add_argument("--generations", default=DEFAULT_GENERATIONS, help=f"generations per restart, one value or one per start (default {DEFAULT_GENERATIONS})")
-    parser.add_argument("--min-sigma", type=float, default=DEFAULT_MIN_SIGMA, help="stop a restart when sigma max(d) falls below it (default 0 = off)")
+    parser.add_argument(
+        "--generations", default=DEFAULT_GENERATIONS,
+        help=f"the maximum generations per restart, one value or one per start; the stop rule usually ends a restart earlier (default {DEFAULT_GENERATIONS})",
+    )
+    parser.add_argument(
+        "--stop-window", type=int, default=DEFAULT_STOP_WINDOW,
+        help=(
+            "stop rule: a restart ends when the best loss so far fell by less than --stop-loss-improvement over this many "
+            f"generations AND the search has contracted (--stop-spread); 0 = no automatic stop, every restart runs --generations (default {DEFAULT_STOP_WINDOW})"
+        ),
+    )
+    parser.add_argument(
+        "--stop-loss-improvement", type=float, default=DEFAULT_STOP_LOSS_IMPROVEMENT,
+        help=f"stop rule, no progress: the fall of the best loss so far over the window below which the loss counts as stalled (default {DEFAULT_STOP_LOSS_IMPROVEMENT:g})",
+    )
+    parser.add_argument(
+        "--stop-spread", type=float, default=DEFAULT_STOP_SPREAD,
+        help=f"stop rule, contracted: the largest per-factor standard deviation sigma sqrt(C_ii) is below this, in unit-cube coordinates (default {DEFAULT_STOP_SPREAD:g})",
+    )
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED, help=f"random seed (default {DEFAULT_SEED})")
     parser.add_argument("--resolution-schedule", default=DEFAULT_RESOLUTION_SCHEDULE, help=f"'fraction:factor,...' by generation fraction (default {DEFAULT_RESOLUTION_SCHEDULE})")
     parser.add_argument("--resume", action="store_true", help="continue an interrupted fit from its checkpoints")
